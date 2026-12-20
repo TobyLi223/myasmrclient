@@ -11,7 +11,7 @@ void main() {
           'https://v.weeab0o.xyz/RJ01778894.m3u8'
           '#eara-chapter=190000,1355000&file=02.m4a',
         ),
-        headers: {},
+        headers: const {'Referer': 'https://japaneseasmr.com/'},
         id: 'eara:153256:chapter-2',
         title: '02.m4a',
         album: 'Eara work',
@@ -22,6 +22,10 @@ void main() {
     final clipping = source as ja.ClippingAudioSource;
     expect(clipping.start, const Duration(milliseconds: 190000));
     expect(clipping.end, const Duration(milliseconds: 1355000));
+    expect(clipping.child, isA<ja.HlsAudioSource>());
+    expect((clipping.child as ja.HlsAudioSource).headers, {
+      'Referer': 'https://japaneseasmr.com/',
+    });
     expect(clipping.child.uri.host, 'v.weeab0o.xyz');
     expect(clipping.child.uri.path, '/RJ01778894.m3u8');
     expect(clipping.child.uri.hasFragment, isFalse);
@@ -40,6 +44,27 @@ void main() {
 
     expect(source, isA<ja.UriAudioSource>());
     expect((source as ja.UriAudioSource).uri.host, 'media.example');
+  });
+
+  test('Eara final chapter keeps its open-ended range', () {
+    final source = audioSourceForQueueItem(
+      AudioQueueItem(
+        uri: Uri.parse(
+          'https://v.weeab0o.xyz/RJ01707048.m3u8'
+          '#eara-chapter=106000,&file=02.m4a',
+        ),
+        headers: const {'Referer': 'https://japaneseasmr.com/'},
+        id: 'eara:150867:chapter-2',
+        title: '02.m4a',
+        album: 'Eara work',
+      ),
+    );
+
+    expect(source, isA<ja.ClippingAudioSource>());
+    final clipping = source as ja.ClippingAudioSource;
+    expect(clipping.start, const Duration(milliseconds: 106000));
+    expect(clipping.end, isNull);
+    expect(clipping.child.uri.hasFragment, isFalse);
   });
 
   test('invalid chapter ranges are not interpreted as clipping metadata', () {

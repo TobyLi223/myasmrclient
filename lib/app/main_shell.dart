@@ -14,6 +14,7 @@ import '../data/local/app_settings_repository.dart';
 import '../data/local/local_subtitle_library.dart';
 import '../data/remote/asmr_one_repository.dart';
 import '../data/remote/eara_repository.dart';
+import '../domain/media_auth_policy.dart';
 import '../domain/work.dart';
 import '../features/account/asmr_one_account_controller.dart';
 import '../features/discover/discover_controller.dart';
@@ -83,7 +84,7 @@ class _MainShellState extends State<MainShell> {
                 JustAudioPlaybackService.production(),
             autoNext: () => _settings?.settings.autoNext ?? true,
             headersForTrack: (track) async {
-              return _mediaHeaders(track.sourceKey);
+              return _mediaHeaders(track.sourceKey, Uri.parse(track.uri));
             },
           );
     if (works == null) {
@@ -241,10 +242,14 @@ class _MainShellState extends State<MainShell> {
     );
   }
 
-  Future<Map<String, String>> _mediaHeaders(String sourceKey) async {
-    if (sourceKey != 'asmr-one') return const {};
+  Future<Map<String, String>> _mediaHeaders(String sourceKey, Uri uri) async {
+    if (!maySendAsmrOneToken(sourceKey: sourceKey, uri: uri)) {
+      return const {};
+    }
     final token = await widget.sessionStore?.readToken();
-    return token == null ? const {} : {'authorization': 'Bearer $token'};
+    return token == null || token.isEmpty
+        ? const {}
+        : {'authorization': 'Bearer $token'};
   }
 
   void _openFullPlayer() {

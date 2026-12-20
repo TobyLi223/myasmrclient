@@ -5,6 +5,7 @@ import 'package:video_player/video_player.dart';
 
 import '../../domain/media_kind.dart';
 import '../../domain/track_node.dart';
+import '../player/audio_playback_service.dart';
 import '../player/playback_controller.dart';
 import '../player/player_layout.dart';
 
@@ -37,6 +38,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   }
 
   Future<void> _initialize() async {
+    await widget.playback?.pause();
     final rawUrl = widget.track.streamUrl ?? widget.track.downloadUrl;
     final uri = Uri.tryParse(rawUrl ?? '');
     if (uri == null || !uri.hasScheme || !uri.hasAuthority) {
@@ -48,14 +50,34 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     );
     _controller = controller;
     await controller.initialize();
+    if (!mounted || !identical(_controller, controller)) {
+      await controller.dispose();
+      return;
+    }
     await controller.play();
     _scheduleControlsHide();
   }
 
   @override
+  void didUpdateWidget(covariant VideoPlayerScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.track != widget.track ||
+        oldWidget.headers != widget.headers) {
+      final oldController = _controller;
+      _controller = null;
+      if (oldController != null) unawaited(oldController.dispose());
+      _hideControlsTimer?.cancel();
+      _controlsVisible = true;
+      _initialization = _initialize();
+    }
+  }
+
+  @override
   void dispose() {
     _hideControlsTimer?.cancel();
-    _controller?.dispose();
+    final controller = _controller;
+    _controller = null;
+    if (controller != null) unawaited(controller.dispose());
     super.dispose();
   }
 
@@ -83,99 +105,104 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                     : 16 / 9,
                 child: ValueListenableBuilder<VideoPlayerValue>(
                   valueListenable: controller,
-                  builder: (context, value, _) => GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: _toggleControls,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        VideoPlayer(controller),
-                        if (_controlsVisible) ...[
-                          const ColoredBox(color: Color(0x33000000)),
-                          Positioned.fill(
-                            child: Center(
-                              child: IconButton.filledTonal(
-                                key: const ValueKey('video-play-pause'),
-                                tooltip: value.isPlaying ? '暂停' : '播放',
-                                iconSize: 38,
-                                onPressed: _togglePlayback,
-                                icon: Icon(
-                                  value.isPlaying
-                                      ? Icons.pause_rounded
-                                      : Icons.play_arrow_rounded,
+                  builder: (context, value, _) {
+                    if (value.hasError) {
+                      return _errorState(value.errorDescription);
+                    }
+                    return GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _toggleControls,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          VideoPlayer(controller),
+                          if (_controlsVisible) ...[
+                            const ColoredBox(color: Color(0x33000000)),
+                            Positioned.fill(
+                              child: Center(
+                                child: IconButton.filledTonal(
+                                  key: const ValueKey('video-play-pause'),
+                                  tooltip: value.isPlaying ? '暂停' : '播放',
+                                  iconSize: 38,
+                                  onPressed: _togglePlayback,
+                                  icon: Icon(
+                                    value.isPlaying
+                                        ? Icons.pause_rounded
+                                        : Icons.play_arrow_rounded,
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                          Positioned(
-                            left: 12,
-                            right: 12,
-                            bottom: 8,
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                // video_player still builds this widget from
-                                // Flutter's legacy Material library.
-                                // ignore: deprecated_member_use
-                                MaterialUiCompatibilityBridge(
-                                  child: VideoProgressIndicator(
-                                    controller,
-                                    allowScrubbing: true,
-                                    colors: VideoProgressColors(
-                                      playedColor: Theme.of(context)
-                                          .colorScheme
-                                          .primary,
-                                      bufferedColor: Colors.white54,
-                                      backgroundColor: Colors.white24,
+                            Positioned(
+                              left: 12,
+                              right: 12,
+                              bottom: 8,
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  // video_player still builds this widget from
+                                  // Flutter's legacy Material library.
+                                  // ignore: deprecated_member_use
+                                  MaterialUiCompatibilityBridge(
+                                    child: VideoProgressIndicator(
+                                      controller,
+                                      allowScrubbing: true,
+                                      colors: VideoProgressColors(
+                                        playedColor: Theme.of(context)
+                                            .colorScheme
+                                            .primary,
+                                        bufferedColor: Colors.white54,
+                                        backgroundColor: Colors.white24,
+                                      ),
                                     ),
                                   ),
-                                ),
-                                const SizedBox(height: 4),
-                                Row(
-                                  children: [
-                                    Text(
-                                      '${_time(value.position)} / ${_time(value.duration)}',
-                                      style: const TextStyle(
+                                  const SizedBox(height: 4),
+                                  Row(
+                                    children: [
+                                      Text(
+                                        '${_time(value.position)} / ${_time(value.duration)}',
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 12,
+                                        ),
+                                      ),
+                                      const Spacer(),
+                                      IconButton(
+                                        key: const ValueKey('video-replay-10'),
+                                        tooltip: '后退 10 秒',
                                         color: Colors.white,
-                                        fontSize: 12,
+                                        onPressed: () => controller.seekTo(
+                                          value.position -
+                                              const Duration(seconds: 10),
+                                        ),
+                                        icon: const Icon(Icons.replay_10),
                                       ),
-                                    ),
-                                    const Spacer(),
-                                    IconButton(
-                                      key: const ValueKey('video-replay-10'),
-                                      tooltip: '后退 10 秒',
-                                      color: Colors.white,
-                                      onPressed: () => controller.seekTo(
-                                        value.position -
-                                            const Duration(seconds: 10),
+                                      IconButton(
+                                        key: const ValueKey('video-forward-10'),
+                                        tooltip: '前进 10 秒',
+                                        color: Colors.white,
+                                        onPressed: () => controller.seekTo(
+                                          value.position +
+                                              const Duration(seconds: 10),
+                                        ),
+                                        icon: const Icon(Icons.forward_10),
                                       ),
-                                      icon: const Icon(Icons.replay_10),
-                                    ),
-                                    IconButton(
-                                      key: const ValueKey('video-forward-10'),
-                                      tooltip: '前进 10 秒',
-                                      color: Colors.white,
-                                      onPressed: () => controller.seekTo(
-                                        value.position +
-                                            const Duration(seconds: 10),
-                                      ),
-                                      icon: const Icon(Icons.forward_10),
-                                    ),
-                                  ],
-                                ),
-                              ],
+                                    ],
+                                  ),
+                                ],
+                              ),
                             ),
-                          ),
+                          ],
+                          if (value.isBuffering)
+                            const Center(
+                              child: CircularProgressIndicator(
+                                color: Colors.white,
+                              ),
+                            ),
                         ],
-                        if (value.isBuffering)
-                          const Center(
-                            child: CircularProgressIndicator(
-                              color: Colors.white,
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
+                      ),
+                    );
+                  },
                 ),
               );
             },
@@ -193,7 +220,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         const Icon(Icons.error_outline, color: Colors.white70, size: 40),
         const SizedBox(height: 8),
         Text(
-          error is FormatException ? error.message : '视频加载失败',
+          error is FormatException
+              ? error.message
+              : readablePlaybackError(error?.toString()),
           style: const TextStyle(color: Colors.white),
           textAlign: TextAlign.center,
         ),
@@ -210,7 +239,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   void _retry() {
     final oldController = _controller;
     _controller = null;
-    oldController?.dispose();
+    if (oldController != null) unawaited(oldController.dispose());
     setState(() {
       _initialization = _initialize();
     });

@@ -57,6 +57,10 @@ void main() {
       classifyMedia(node(url: 'https://cdn.test/a.mp3?token=x')),
       MediaKind.audio,
     );
+    expect(
+      classifyMedia(node(url: 'https://cdn.test/playlist.m3u8')),
+      MediaKind.unknown,
+    );
   });
 
   test('attaches the JapaneseASMR Referer to verified source media hosts', () {
@@ -73,7 +77,10 @@ void main() {
       mediaRequestHeaders(Uri.parse('https://pic.weeabo0.xyz/a')),
       isEmpty,
     );
-    expect(mediaRequestHeaders(Uri.parse('https://weeab0o.xyz.evil/a')), isEmpty);
+    expect(
+      mediaRequestHeaders(Uri.parse('https://weeab0o.xyz.evil/a')),
+      isEmpty,
+    );
     expect(mediaRequestHeaders(Uri.parse('https://xweeab0o.xyz/a')), isEmpty);
     expect(
       mediaRequestHeaders(Uri.parse('https://japaneseasmr.com.evil/a')),

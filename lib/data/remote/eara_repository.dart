@@ -2,6 +2,8 @@ import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
+import '../../domain/eara_chapter_reference.dart';
+import '../../domain/media_kind.dart' show mediaRequestHeaders;
 import '../../domain/source_host_policy.dart';
 import '../../domain/source_work.dart';
 import '../../domain/track_node.dart';
@@ -60,7 +62,91 @@ class EaraRepository {
         .replace(queryParameters: {'rj': rj.trim().toUpperCase()});
     final response = await _get(uri);
     _ensureSuccess(response, 'tracks');
-    return _parser.parseTracks(response.body);
+    return _resolveOpenEndedHlsChapters(_parser.parseTracks(response.body));
+  }
+
+  Future<List<TrackNode>> _resolveOpenEndedHlsChapters(
+    List<TrackNode> tracks,
+  ) async {
+    final playlistDurations = <String, Future<int?>>{};
+    final resolved = <TrackNode>[];
+
+    for (final track in tracks) {
+      final rawUrl = track.streamUrl;
+      final uri = rawUrl == null ? null : Uri.tryParse(rawUrl);
+      final chapter = uri == null ? null : EaraChapterReference.parse(uri);
+      if (chapter == null ||
+          chapter.end != null ||
+          !chapter.streamUri.path.toLowerCase().endsWith('.m3u8')) {
+        resolved.add(track);
+        continue;
+      }
+
+      final key = chapter.streamUri.toString();
+      final endMs = await (playlistDurations[key] ??= _hlsVodDurationMs(
+        chapter.streamUri,
+      ));
+      final startMs = chapter.start.inMilliseconds;
+      if (endMs == null || endMs <= startMs) {
+        resolved.add(track);
+        continue;
+      }
+
+      final fragmentFields = Uri.splitQueryString(uri!.fragment);
+      fragmentFields['eara-chapter'] = '$startMs,$endMs';
+      final updatedUri = uri.replace(
+        fragment: Uri(queryParameters: fragmentFields).query,
+      );
+      resolved.add(
+        TrackNode(
+          trackKey: track.trackKey,
+          parentKey: track.parentKey,
+          title: track.title,
+          type: track.type,
+          duration: track.duration ?? Duration(milliseconds: endMs - startMs),
+          streamUrl: updatedUri.toString(),
+          downloadUrl: track.downloadUrl,
+          mimeType: track.mimeType,
+          fileSizeBytes: track.fileSizeBytes,
+          sortOrder: track.sortOrder,
+          extraJson: track.extraJson,
+        ),
+      );
+    }
+
+    return resolved;
+  }
+
+  Future<int?> _hlsVodDurationMs(Uri uri) async {
+    try {
+      final response = await _get(
+        uri,
+        headers: mediaRequestHeaders(uri),
+      ).timeout(const Duration(seconds: 15));
+      if (response.statusCode != 200 ||
+          response.bodyBytes.length > 2 * 1024 * 1024) {
+        return null;
+      }
+
+      final body = response.body;
+      if (!body.startsWith('#EXTM3U') || !body.contains('#EXT-X-ENDLIST')) {
+        return null;
+      }
+      var totalSeconds = 0.0;
+      var segmentCount = 0;
+      for (final line in body.split(RegExp(r'\r?\n'))) {
+        if (!line.startsWith('#EXTINF:')) continue;
+        final value = line.substring('#EXTINF:'.length).split(',').first;
+        final seconds = double.tryParse(value);
+        if (seconds == null || !seconds.isFinite || seconds <= 0) return null;
+        totalSeconds += seconds;
+        segmentCount++;
+      }
+      if (segmentCount == 0) return null;
+      return (totalSeconds * 1000).round();
+    } catch (_) {
+      return null;
+    }
   }
 
   Uri _endpoint(String path) {
@@ -68,8 +154,13 @@ class EaraRepository {
     return Uri.parse('$base$path');
   }
 
-  Future<http.Response> _get(Uri uri) async {
-    final request = http.Request('GET', uri)..followRedirects = false;
+  Future<http.Response> _get(
+    Uri uri, {
+    Map<String, String> headers = const {},
+  }) async {
+    final request = http.Request('GET', uri)
+      ..followRedirects = false
+      ..headers.addAll(headers);
     final response = await client.send(request);
     return http.Response.fromStream(response);
   }

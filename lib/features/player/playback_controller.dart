@@ -30,6 +30,8 @@ class AudioTrack {
 
 Map<String, String> streamHeadersFor(Uri uri) => mediaRequestHeaders(uri);
 
+enum QueueLoadResult { loaded, empty, failed }
+
 class PlaybackController extends ChangeNotifier {
   PlaybackController({
     required WorkRepository works,
@@ -129,9 +131,10 @@ class PlaybackController extends ChangeNotifier {
     return next;
   }
 
-  Future<void> loadQueue(
+  Future<QueueLoadResult> loadQueue(
     List<AudioTrack> tracks, {
     int initialIndex = 0,
+    bool restoreSavedState = true,
   }) async {
     if (tracks.isEmpty) {
       queue = const [];
@@ -142,7 +145,7 @@ class PlaybackController extends ChangeNotifier {
       isLoading = false;
       errorMessage = null;
       notifyListeners();
-      return;
+      return QueueLoadResult.empty;
     }
     if (initialIndex < 0 || initialIndex >= tracks.length) {
       throw RangeError.index(initialIndex, tracks);
@@ -156,27 +159,33 @@ class PlaybackController extends ChangeNotifier {
     errorMessage = null;
     notifyListeners();
     try {
-      final first = queue[currentIndex];
-      final saved = await _works.getPlaybackState(first.rj);
-      if (saved != null &&
-          saved.sourceKey == first.sourceKey &&
-          saved.sourceId == first.sourceId) {
-        final resumeIndex = queue.indexWhere(
-          (item) =>
-              item.trackKey == saved.trackKey &&
-              item.sourceKey == saved.sourceKey &&
-              item.sourceId == saved.sourceId,
-        );
-        if (resumeIndex >= 0) {
-          currentIndex = resumeIndex;
-          position = saved.position;
+      if (restoreSavedState) {
+        final first = queue[currentIndex];
+        final saved = await _works.getPlaybackState(first.rj);
+        if (saved != null &&
+            saved.sourceKey == first.sourceKey &&
+            saved.sourceId == first.sourceId) {
+          final resumeIndex = queue.indexWhere(
+            (item) =>
+                item.trackKey == saved.trackKey &&
+                item.sourceKey == saved.sourceKey &&
+                item.sourceId == saved.sourceId,
+          );
+          if (resumeIndex >= 0) {
+            currentIndex = resumeIndex;
+            position = saved.position;
+          }
         }
       }
       await _audio.setAutomaticNextEnabled(_automaticNextEnabled);
       await _loadQueue();
       if (position > Duration.zero) await _audio.seek(position);
+      return errorMessage == null
+          ? QueueLoadResult.loaded
+          : QueueLoadResult.failed;
     } catch (error) {
       _setError(_readableError(error));
+      return QueueLoadResult.failed;
     } finally {
       isLoading = false;
       notifyListeners();
@@ -258,8 +267,13 @@ class PlaybackController extends ChangeNotifier {
     List<AudioTrack> tracks, {
     int initialIndex = 0,
   }) async {
-    await loadQueue(tracks, initialIndex: initialIndex);
-    await play();
+    final result = await loadQueue(
+      tracks,
+      initialIndex: initialIndex,
+      restoreSavedState: false,
+    );
+    if (result != QueueLoadResult.loaded || errorMessage != null) return;
+    await _runAudioAction(_audio.play, clearError: false);
   }
 
   Future<void> pause() => _runAudioAction(_audio.pause);
@@ -332,8 +346,9 @@ class PlaybackController extends ChangeNotifier {
   Future<void> _runAudioAction(
     Future<void> Function() action, {
     bool notifyLoading = true,
+    bool clearError = true,
   }) async {
-    errorMessage = null;
+    if (clearError) errorMessage = null;
     if (notifyLoading) isLoading = true;
     notifyListeners();
     try {
@@ -351,7 +366,7 @@ class PlaybackController extends ChangeNotifier {
       RegExp(r'^Bad state:\s*'),
       '',
     );
-    return message.trim().isEmpty ? 'Playback failed' : message;
+    return readablePlaybackError(message);
   }
 
   void _setError(String value) {

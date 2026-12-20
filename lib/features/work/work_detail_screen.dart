@@ -869,7 +869,7 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
       };
     } else if (canOpen && kind == MediaKind.video) {
       action = () async {
-        final headers = await _headersFor(source.sourceKey);
+        final headers = await _headersFor(source.sourceKey, Uri.parse(url));
         if (!context.mounted) return;
         await Navigator.of(context).push(
           MaterialPageRoute<void>(
@@ -883,7 +883,7 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
       };
     } else if (canOpen && kind == MediaKind.image) {
       action = () async {
-        final headers = await _headersFor(source.sourceKey);
+        final headers = await _headersFor(source.sourceKey, Uri.parse(url));
         if (!context.mounted) return;
         await Navigator.of(context).push(
           MaterialPageRoute<void>(
@@ -897,7 +897,7 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
       };
     } else if (canOpen && isTextDocumentTrack(track)) {
       action = () async {
-        final headers = await _headersFor(source.sourceKey);
+        final headers = await _headersFor(source.sourceKey, Uri.parse(url));
         if (!context.mounted) return;
         await Navigator.of(context).push(
           MaterialPageRoute<void>(
@@ -1030,8 +1030,8 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
     );
   }
 
-  Future<Map<String, String>> _headersFor(String sourceKey) async =>
-      await widget.mediaHeaders?.call(sourceKey) ?? const {};
+  Future<Map<String, String>> _headersFor(String sourceKey, Uri uri) async =>
+      await widget.mediaHeaders?.call(sourceKey, uri) ?? const {};
 
   Future<void> _download(
     BuildContext context,
@@ -1039,7 +1039,10 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
     String sourceKey,
   ) async {
     try {
-      final headers = await _headersFor(sourceKey);
+      final rawUrl = track.downloadUrl ?? track.streamUrl;
+      final headers = rawUrl == null
+          ? const <String, String>{}
+          : await _headersFor(sourceKey, Uri.parse(rawUrl));
       final file = await downloadMediaFile(track, headers: headers);
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(

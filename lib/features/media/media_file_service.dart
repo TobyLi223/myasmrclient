@@ -8,6 +8,7 @@ import '../../domain/track_node.dart';
 
 typedef MediaHeadersLoader = Future<Map<String, String>> Function(
   String sourceKey,
+  Uri uri,
 );
 
 bool isTextDocumentTrack(TrackNode track) {

@@ -59,6 +59,7 @@ MediaKind classifyMedia(TrackNode track) {
   }
   final uri = Uri.tryParse(track.streamUrl ?? track.downloadUrl ?? '');
   final path = uri?.path.toLowerCase() ?? '';
+  if (_isAudioHlsTrack(track, uri, mime)) return MediaKind.audio;
   if (const {
     '.mp3',
     '.m4a',
@@ -93,6 +94,45 @@ MediaKind classifyMedia(TrackNode track) {
     return MediaKind.image;
   }
   return MediaKind.unknown;
+}
+
+bool _isAudioHlsTrack(TrackNode track, Uri? uri, String mime) {
+  final isHls =
+      uri?.path.toLowerCase().endsWith('.m3u8') == true ||
+      const {
+        'application/x-mpegurl',
+        'application/vnd.apple.mpegurl',
+      }.contains(mime);
+  if (!isHls) return false;
+  if (_hasAudioExtension(track.title)) return true;
+
+  final fragment = uri?.fragment;
+  if (fragment == null || !fragment.startsWith('eara-chapter=')) return false;
+  try {
+    return _hasAudioExtension(Uri.splitQueryString(fragment)['file'] ?? '');
+  } on FormatException {
+    return false;
+  }
+}
+
+bool _hasAudioExtension(String value) {
+  final normalized = value
+      .trim()
+      .toLowerCase()
+      .split('?')
+      .first
+      .split('#')
+      .first;
+  return const {
+    '.mp3',
+    '.m4a',
+    '.aac',
+    '.ogg',
+    '.opus',
+    '.wav',
+    '.flac',
+    '.wma',
+  }.any(normalized.endsWith);
 }
 
 Map<String, dynamic> _extra(String? json) {

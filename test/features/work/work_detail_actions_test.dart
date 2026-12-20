@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:asmr_client/data/local/local_subtitle_library.dart';
+import 'package:asmr_client/data/remote/eara_parser.dart';
 import 'package:asmr_client/domain/source_work.dart';
 import 'package:asmr_client/domain/track_node.dart';
 import 'package:asmr_client/features/media/media_file_service.dart';
@@ -170,6 +171,23 @@ void main() {
     },
   );
 
+  test('Eara playback selects the download candidate from parsed fields', () {
+    final track = const EaraParser().parseTracks('''
+          [{
+            "id":"regular",
+            "type":"audio",
+            "title":"Regular.mp3",
+            "streamUrl":"https://media.test/stream.mp3",
+            "mediaUrl":"https://media.test/download.mp3"
+          }]
+        ''').single;
+
+    expect(
+      playbackUrlForTrack(track, sourceKey: 'eara'),
+      'https://media.test/download.mp3',
+    );
+  });
+
   test('Eara chapters keep the verified v.weeab0o.xyz playback URL', () {
     const source = SourceWork(
       sourceKey: 'eara',
@@ -193,6 +211,34 @@ void main() {
     expect(queue, hasLength(1));
     expect(Uri.parse(queue.single.uri).host, 'v.weeab0o.xyz');
     expect(queue.single.uri, contains('#eara-chapter=0,190000'));
+  });
+
+  test('Eara M4A chapters backed by HLS playlists enter the audio queue', () {
+    const source = SourceWork(
+      sourceKey: 'eara',
+      sourceId: '153256',
+      rj: 'RJ01778894',
+      title: 'Eara work',
+      tracks: [
+        TrackNode(
+          trackKey: 'chapter-2',
+          parentKey: 'folder',
+          title: 'Chapter 2',
+          type: 'file',
+          mimeType: 'application/x-mpegURL',
+          streamUrl:
+              'https://v.weeab0o.xyz/RJ01778894.m3u8'
+              '#eara-chapter=190000,1355000&file=02.m4a',
+          sortOrder: 0,
+        ),
+      ],
+    );
+
+    final queue = audioTracksForSource(source);
+
+    expect(queue, hasLength(1));
+    expect(queue.single.trackKey, 'chapter-2');
+    expect(queue.single.uri, contains('.m3u8#eara-chapter=190000,1355000'));
   });
 
   test('Eara playback refuses JapaneseASMR page URLs as media targets', () {

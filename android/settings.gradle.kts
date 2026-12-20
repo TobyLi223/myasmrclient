@@ -24,3 +24,5 @@ plugins {
 }
 
 include(":app")
+include(":media-http")
+project(":media-http").projectDir = file("media-http")

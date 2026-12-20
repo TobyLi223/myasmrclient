@@ -152,6 +152,81 @@ void main() {
     expect(audio.playCount, 1);
     await controller.dispose();
   });
+  test(
+    'explicit track selection takes precedence over saved playback state',
+    () async {
+      await seed();
+      await repository.savePlaybackState(
+        PlaybackState(
+          rj: 'RJ001234',
+          sourceKey: 'japanese-asmr',
+          sourceId: 'w1',
+          trackKey: '1',
+          position: const Duration(seconds: 42),
+          updatedAt: DateTime.utc(2026),
+        ),
+      );
+      final audio = FakeAudioPlaybackService();
+      final controller = PlaybackController(works: repository, audio: audio);
+
+      await controller.playQueue(queue, initialIndex: 1);
+
+      expect(controller.currentTrack?.trackKey, '2');
+      expect(audio.lastLoadedUri, Uri.parse('https://media.example/2.mp3'));
+      expect(audio.lastSeek, isNull);
+      expect(audio.playCount, 1);
+      await controller.dispose();
+    },
+  );
+  test('does not play or clear the error when queue loading throws', () async {
+    await seed();
+    final audio = FakeAudioPlaybackService()..loadFailure = 'queue load failed';
+    final controller = PlaybackController(works: repository, audio: audio);
+
+    await controller.playQueue(queue);
+
+    expect(audio.playCount, 0);
+    expect(controller.errorMessage, 'queue load failed');
+    await controller.dispose();
+  });
+  test('passes a 403 source error to the playback UI', () async {
+    await seed();
+    final audio = FakeAudioPlaybackService();
+    final controller = PlaybackController(works: repository, audio: audio);
+    await controller.loadQueue(queue);
+
+    audio.errors.add('Response code: 403');
+    await Future<void>.delayed(Duration.zero);
+
+    expect(controller.errorMessage, contains('403'));
+    await controller.dispose();
+  });
+  test('does not start playback for an empty queue', () async {
+    await seed();
+    final audio = FakeAudioPlaybackService();
+    final controller = PlaybackController(works: repository, audio: audio);
+
+    await controller.playQueue(const []);
+
+    expect(audio.playCount, 0);
+    expect(controller.errorMessage, isNull);
+    await controller.dispose();
+  });
+  test(
+    'does not clear an asynchronous source error emitted while loading',
+    () async {
+      await seed();
+      final audio = FakeAudioPlaybackService()
+        ..loadErrorMessage = 'source error during load';
+      final controller = PlaybackController(works: repository, audio: audio);
+
+      await controller.playQueue(queue);
+
+      expect(audio.playCount, 0);
+      expect(controller.errorMessage, 'source error during load');
+      await controller.dispose();
+    },
+  );
   test('seeks past one hour when track duration allows it', () async {
     await seed();
     final audio = FakeAudioPlaybackService();
@@ -264,6 +339,10 @@ void main() {
       'Referer': 'https://japaneseasmr.com/',
     });
     expect(
+      streamHeadersFor(Uri.parse('https://v.weeab0o.xyz/RJ01778894.m3u8')),
+      {'Referer': 'https://japaneseasmr.com/'},
+    );
+    expect(
       streamHeadersFor(Uri.parse('https://pic.weeabo0.xyz/a.mp3')),
       isEmpty,
     );
@@ -276,6 +355,31 @@ void main() {
       isEmpty,
     );
     expect(streamHeadersFor(Uri.parse('https://media.example/a.mp3')), isEmpty);
+  });
+
+  test('adds the verified Referer to an Eara HLS chapter queue item', () async {
+    final audio = FakeAudioPlaybackService();
+    final controller = PlaybackController(works: repository, audio: audio);
+    try {
+      await controller.loadQueue([
+        const AudioTrack(
+          rj: 'RJ01778894',
+          sourceKey: 'eara',
+          sourceId: '153256',
+          trackKey: 'chapter-2',
+          title: 'Chapter 2',
+          uri:
+              'https://v.weeab0o.xyz/RJ01778894.m3u8'
+              '#eara-chapter=190000,1355000&file=02.m4a',
+        ),
+      ]);
+
+      expect(audio.loadedItems.single.headers, {
+        'Referer': 'https://japaneseasmr.com/',
+      });
+    } finally {
+      await controller.dispose();
+    }
   });
 
   test(
@@ -342,6 +446,7 @@ class FakeAudioPlaybackService implements AudioPlaybackService {
   Duration? lastSeek;
   String? playFailure;
   String? loadFailure;
+  String? loadErrorMessage;
   @override
   Stream<Duration?> get durationStream => durations.stream;
   @override
@@ -363,6 +468,7 @@ class FakeAudioPlaybackService implements AudioPlaybackService {
     List<AudioQueueItem> items, {
     required int initialIndex,
   }) async {
+    if (loadFailure != null) throw StateError(loadFailure!);
     loadedItems = items;
     final item = items[initialIndex];
     lastLoadedUri = item.uri;
@@ -371,6 +477,10 @@ class FakeAudioPlaybackService implements AudioPlaybackService {
     lastMetadataArtworkUrl = item.artworkUrl;
     _currentIndex = initialIndex;
     indices.add(initialIndex);
+    if (loadErrorMessage != null) {
+      errors.add(loadErrorMessage!);
+      await Future<void>.delayed(Duration.zero);
+    }
   }
 
   @override

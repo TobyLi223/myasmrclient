@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:asmr_client/domain/card_tag_category.dart';
+import 'package:asmr_client/domain/eara_chapter_reference.dart';
 import 'package:asmr_client/domain/work_card_metadata.dart';
 import 'package:asmr_client/data/remote/eara_repository.dart';
 import 'package:asmr_client/data/remote/eara_parser.dart';
@@ -209,7 +210,35 @@ void main() {
       expect(nodes[0].mimeType, 'video/mp4');
       expect(nodes[0].streamUrl, 'https://media.test/a');
       expect(nodes[1].mimeType, 'image/webp');
-      expect(nodes[1].streamUrl, 'https://media.test/b');
+      expect(nodes[1].streamUrl, isNull);
+      expect(nodes[1].downloadUrl, 'https://media.test/b');
+    });
+
+    test('keeps Eara playback and download URL candidates separate', () {
+      final nodes = const EaraParser().parseTracks('''
+        [
+          {
+            "id":"both",
+            "streamUrl":"https://media.test/stream.mp3",
+            "mediaUrl":"https://media.test/download.mp3"
+          },
+          {
+            "id":"blank-aliases",
+            "streamUrl":"",
+            "stream_url":"https://media.test/fallback-stream.mp3",
+            "mediaDownloadUrl":"",
+            "media_download_url":"https://media.test/fallback-download.mp3"
+          },
+          {"id":"url-alias","url":"https://media.test/url-download.mp3"}
+        ]
+      ''');
+
+      expect(nodes[0].streamUrl, 'https://media.test/stream.mp3');
+      expect(nodes[0].downloadUrl, 'https://media.test/download.mp3');
+      expect(nodes[1].streamUrl, 'https://media.test/fallback-stream.mp3');
+      expect(nodes[1].downloadUrl, 'https://media.test/fallback-download.mp3');
+      expect(nodes[2].streamUrl, isNull);
+      expect(nodes[2].downloadUrl, 'https://media.test/url-download.mp3');
     });
 
     test('parses live trackTree envelope', () {
@@ -221,6 +250,91 @@ void main() {
       expect(nodes.last.duration, const Duration(milliseconds: 12500));
       expect(nodes.last.streamUrl, 'https://media.test/voice.mp3');
     });
+
+    test('resolves the final Eara HLS chapter end from its VOD playlist', () async {
+      final requests = <http.Request>[];
+      final client = MockClient((request) async {
+        requests.add(request);
+        if (request.url.path == '/api/jp-asmr/tracks') {
+          return http.Response('''
+            {"trackTree":[
+              {"id":"first","title":"First.m4a","type":"audio","duration":10,
+                "streamUrl":"https://v.weeab0o.xyz/RJ01734892.m3u8#eara-chapter=0,10000&file=First.m4a"},
+              {"id":"last","title":"Last.m4a","type":"audio",
+                "streamUrl":"https://v.weeab0o.xyz/RJ01734892.m3u8#eara-chapter=10000,&file=Last.m4a"}
+            ]}
+          ''', 200);
+        }
+        if (request.url.host == 'v.weeab0o.xyz' &&
+            request.url.path == '/RJ01734892.m3u8') {
+          expect(request.headers['referer'], 'https://japaneseasmr.com/');
+          return http.Response(
+            '#EXTM3U\n'
+            '#EXT-X-PLAYLIST-TYPE:VOD\n'
+            '#EXTINF:10.0,\nseg0.ts\n'
+            '#EXTINF:8.5,\nseg1.ts\n'
+            '#EXT-X-ENDLIST\n',
+            200,
+            headers: {'content-type': 'application/vnd.apple.mpegurl'},
+          );
+        }
+        fail(
+          'Unexpected Eara media request: ${request.url.host}${request.url.path}',
+        );
+      });
+      final repository = EaraRepository(
+        backendBaseUri: Uri.parse('https://earaasmr.com'),
+        client: client,
+      );
+
+      final tracks = await repository.getTracks('RJ01734892');
+      final firstChapter = EaraChapterReference.parse(
+        Uri.parse(tracks.first.streamUrl!),
+      );
+      final lastChapter = EaraChapterReference.parse(
+        Uri.parse(tracks.last.streamUrl!),
+      );
+
+      expect(firstChapter?.end, const Duration(seconds: 10));
+      expect(lastChapter?.start, const Duration(seconds: 10));
+      expect(lastChapter?.end, const Duration(milliseconds: 18500));
+      expect(tracks.last.duration, const Duration(milliseconds: 8500));
+      expect(requests, hasLength(2));
+      expect(requests.map((request) => request.url.host), [
+        'earaasmr.com',
+        'v.weeab0o.xyz',
+      ]);
+    });
+
+    test(
+      'keeps the open Eara chapter when its HLS playlist cannot load',
+      () async {
+        final requests = <http.Request>[];
+        final client = MockClient((request) async {
+          requests.add(request);
+          if (request.url.path == '/api/jp-asmr/tracks') {
+            return http.Response('''
+            {"trackTree":[{"id":"last","title":"Last.m4a","type":"audio",
+              "streamUrl":"https://v.weeab0o.xyz/RJ01734892.m3u8#eara-chapter=10000,&file=Last.m4a"}]}
+          ''', 200);
+          }
+          return http.Response('unavailable', 503);
+        });
+        final repository = EaraRepository(
+          backendBaseUri: Uri.parse('https://earaasmr.com'),
+          client: client,
+        );
+
+        final tracks = await repository.getTracks('RJ01734892');
+        final chapter = EaraChapterReference.parse(
+          Uri.parse(tracks.single.streamUrl!),
+        );
+
+        expect(requests, hasLength(2));
+        expect(chapter?.end, isNull);
+        expect(tracks.single.duration, isNull);
+      },
+    );
 
     test('builds the observed search route and maps search results', () async {
       late Uri requested;

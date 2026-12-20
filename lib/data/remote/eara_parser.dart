@@ -99,21 +99,21 @@ class EaraParser {
             type: type,
             duration: _durationFromRaw(raw),
             fileSizeBytes: _fileSizeBytes(raw),
-            streamUrl: _optionalString(
-              raw['stream_url'] ??
-                  raw['streamUrl'] ??
-                  raw['media_stream_url'] ??
-                  raw['mediaStreamUrl'] ??
-                  raw['media_url'] ??
-                  raw['mediaUrl'] ??
-                  raw['url'],
-            ),
-            downloadUrl: _optionalString(
-              raw['download_url'] ??
-                  raw['downloadUrl'] ??
-                  raw['media_download_url'] ??
-                  raw['mediaDownloadUrl'],
-            ),
+            streamUrl: _firstOptionalString(raw, const [
+              'streamUrl',
+              'mediaStreamUrl',
+              'stream_url',
+              'media_stream_url',
+            ]),
+            downloadUrl: _firstOptionalString(raw, const [
+              'mediaDownloadUrl',
+              'media_download_url',
+              'mediaUrl',
+              'media_url',
+              'downloadUrl',
+              'download_url',
+              'url',
+            ]),
             mimeType: mimeType,
             sortOrder: tracks.length,
             extraJson: jsonEncode(raw),
@@ -146,6 +146,14 @@ class EaraParser {
 
   String? _optionalString(dynamic value) =>
       value is String && value.isNotEmpty ? value : null;
+
+  String? _firstOptionalString(Map<String, dynamic> raw, List<String> keys) {
+    for (final key in keys) {
+      final value = raw[key];
+      if (value is String && value.trim().isNotEmpty) return value.trim();
+    }
+    return null;
+  }
 
   String? _coverUrl(Map<String, dynamic> raw, {Uri? relativeBaseUri}) {
     for (final key in [

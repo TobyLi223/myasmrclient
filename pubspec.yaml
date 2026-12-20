@@ -35,7 +35,6 @@ dependencies:
   http: ^1.6.0
   audio_service: ^0.18.19
   just_audio: ^0.10.5
-  just_audio_background: ^0.0.1-beta.17
   video_player: ^2.10.0
   flutter_secure_storage: ^11.2.0
   dynamic_color: ^2.1.0
@@ -44,6 +43,12 @@ dependencies:
   path_provider: ^2.1.6
   archive: ^4.7.1
   file_picker: ^13.6.3
+
+dependency_overrides:
+  just_audio:
+    path: third_party/just_audio
+  video_player_android:
+    path: third_party/video_player_android
 dev_dependencies:
   flutter_test:
     sdk: flutter

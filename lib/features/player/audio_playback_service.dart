@@ -5,6 +5,43 @@ import 'package:just_audio/just_audio.dart' as ja;
 
 import '../../domain/eara_chapter_reference.dart';
 
+String readablePlaybackError(String? rawMessage) {
+  final message = rawMessage?.trim() ?? '';
+  final normalized = message.toLowerCase();
+  if (RegExp(r'\b403\b|forbidden').hasMatch(normalized)) {
+    return '服务器拒绝访问（HTTP 403），请检查账号权限或资源是否可用';
+  }
+  if (RegExp(r'\b401\b|unauthorized').hasMatch(normalized)) {
+    return '登录状态已失效，请重新登录后重试';
+  }
+  if (RegExp(r'time.?out|timed out|sockettimeout').hasMatch(normalized)) {
+    return '音频请求超时，请检查网络后重试';
+  }
+  if (RegExp(r'\b404\b|\b410\b|unknownhost|malformedurl|invalid url')
+      .hasMatch(normalized)) {
+    return '媒体地址无效或已失效，请刷新作品信息后重试';
+  }
+  final withoutUrls = message.replaceAll(
+    RegExp(r'[a-z][a-z0-9+.-]*://[^\s"<>]+', caseSensitive: false),
+    '[媒体地址已隐藏]',
+  );
+  final safeHeaders = withoutUrls.replaceAll(
+    RegExp(
+      r'\b(authorization|cookie|set-cookie)\b\s*[:=]\s*[^\r\n]+',
+      caseSensitive: false,
+    ),
+    '[凭据已隐藏]',
+  );
+  final redacted = safeHeaders.replaceAll(
+    RegExp(
+      r'\b(authorization|cookie|set-cookie|token|signature|sig)\b\s*[:=]\s*[^\s,;]+',
+      caseSensitive: false,
+    ),
+    '[凭据已隐藏]',
+  );
+  return redacted.isEmpty ? '音频播放失败，请重试' : redacted;
+}
+
 ja.AudioSource audioSourceForQueueItem(AudioQueueItem item) {
   final chapter = EaraChapterReference.parse(item.uri);
   final tag = svc.MediaItem(
@@ -101,7 +138,12 @@ class JustAudioPlaybackService extends svc.BaseAudioHandler
     with svc.QueueHandler, svc.SeekHandler
     implements AudioPlaybackService {
   JustAudioPlaybackService([ja.AudioPlayer? player])
-    : _player = player ?? ja.AudioPlayer() {
+    : _player =
+          player ??
+          ja.AudioPlayer(
+            // Native HLS requests reuse these headers for nested playlists and segments.
+            useProxyForRequestHeaders: false,
+          ) {
     _subscriptions.add(_player.currentIndexStream.listen(_onNativeIndex));
   }
 
@@ -155,11 +197,8 @@ class JustAudioPlaybackService extends svc.BaseAudioHandler
       )
       .distinct();
   @override
-  Stream<String> get errorStream => _player.errorStream.map(
-    (error) => error.message?.trim().isNotEmpty == true
-        ? error.message!
-        : 'Unknown playback error',
-  );
+  Stream<String> get errorStream =>
+      _player.errorStream.map((error) => readablePlaybackError(error.message));
   @override
   Stream<int?> get currentIndexStream => _currentIndexController.stream;
 
