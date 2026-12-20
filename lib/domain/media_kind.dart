@@ -1,0 +1,114 @@
+import 'dart:convert';
+
+import 'source_host_policy.dart';
+import 'track_node.dart';
+
+enum MediaKind { audio, video, image, folder, unknown }
+
+Map<String, String> mediaRequestHeaders(Uri uri) =>
+    isJapaneseAsmrRefererHost(uri)
+    ? const {'Referer': 'https://japaneseasmr.com/'}
+    : const {};
+
+MediaKind classifyMedia(TrackNode track) {
+  final type = track.type.trim().toLowerCase();
+  if (const {'folder', 'directory', 'dir'}.contains(type)) {
+    return MediaKind.folder;
+  }
+  if (type.startsWith('audio/')) {
+    return MediaKind.audio;
+  }
+  if (type.startsWith('video/')) {
+    return MediaKind.video;
+  }
+  if (type.startsWith('image/')) {
+    return MediaKind.image;
+  }
+  final raw = _extra(track.extraJson);
+  final mime =
+      (track.mimeType ??
+              _first(raw, const [
+                'mimeType',
+                'mime_type',
+                'contentType',
+                'content_type',
+                'fileType',
+              ]) ??
+              '')
+          .toLowerCase()
+          .split(';')
+          .first
+          .trim();
+  if (mime.startsWith('audio/')) {
+    return MediaKind.audio;
+  }
+  if (mime.startsWith('video/')) {
+    return MediaKind.video;
+  }
+  if (mime.startsWith('image/')) {
+    return MediaKind.image;
+  }
+  if (const {'audio', 'sound', 'music'}.contains(type)) {
+    return MediaKind.audio;
+  }
+  if (const {'video', 'movie'}.contains(type)) {
+    return MediaKind.video;
+  }
+  if (const {'image', 'picture', 'photo'}.contains(type)) {
+    return MediaKind.image;
+  }
+  final uri = Uri.tryParse(track.streamUrl ?? track.downloadUrl ?? '');
+  final path = uri?.path.toLowerCase() ?? '';
+  if (const {
+    '.mp3',
+    '.m4a',
+    '.aac',
+    '.ogg',
+    '.opus',
+    '.wav',
+    '.flac',
+    '.wma',
+  }.any(path.endsWith)) {
+    return MediaKind.audio;
+  }
+  if (const {
+    '.mp4',
+    '.m4v',
+    '.mov',
+    '.webm',
+    '.mkv',
+    '.3gp',
+  }.any(path.endsWith)) {
+    return MediaKind.video;
+  }
+  if (const {
+    '.jpg',
+    '.jpeg',
+    '.png',
+    '.gif',
+    '.webp',
+    '.bmp',
+    '.avif',
+  }.any(path.endsWith)) {
+    return MediaKind.image;
+  }
+  return MediaKind.unknown;
+}
+
+Map<String, dynamic> _extra(String? json) {
+  if (json == null) return const {};
+  try {
+    final value = jsonDecode(json);
+    return value is Map<String, dynamic> ? value : const {};
+  } catch (_) {
+    return const {};
+  }
+}
+
+String? _first(Map<String, dynamic> raw, List<String> keys) {
+  for (final key in keys) {
+    final value = raw[key];
+    if (value is String && value.trim().isNotEmpty) return value;
+  }
+  return null;
+}

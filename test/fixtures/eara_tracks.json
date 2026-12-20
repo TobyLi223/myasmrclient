@@ -1,0 +1,21 @@
+[
+  {
+    "id": "folder-1",
+    "title": "Main story",
+    "type": "folder",
+    "children": [
+      {
+        "id": "track-1",
+        "title": "Part one",
+        "type": "audio",
+        "duration": 123.5,
+        "file_size_bytes": 2048,
+        "mime_type": "audio/mpeg",
+        "stream_url": "https://media.example/1.mp3",
+        "download_url": "https://media.example/1-download.mp3"
+      },
+      { "id": "future-node", "title": "Future node", "type": "brand_new", "children": [{"id":"child", "title":"Child", "type":"audio"}] }
+    ]
+  },
+  { "id": "track-2", "title": "Outro", "type": "audio", "duration": 4, "file_size_bytes": 1536 }
+]
