@@ -86,6 +86,10 @@ void main() {
       'secret',
     );
     await tester.tap(find.byKey(const ValueKey('asmr-one-login')));
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
     await tester.pumpAndSettle();
 
     expect(store.value, 'secure-token');
@@ -160,6 +164,511 @@ void main() {
       expect(store.value, 'saved-token');
       expect(store.clearCount, 0);
       expect(account.error, contains('无法验证'));
+      account.dispose();
+    },
+  );
+
+  test(
+    'Eara favorite reuses the owned other-source playlist and saves locally',
+    () async {
+      final requests = <http.Request>[];
+      final account =
+          controller(
+              repository: AsmrOneRepository(
+                baseUri: Uri.parse('https://api.test'),
+                client: MockClient((request) async {
+                  requests.add(request);
+                  if (request.url.path ==
+                      '/api/playlist/add-works-to-playlist') {
+                    return http.Response('{"success":true}', 200);
+                  }
+                  return http.Response('unexpected request', 500);
+                }),
+              ),
+            )
+            ..token = 'session-token'
+            ..userName = 'listener'
+            ..cloudPlaylists = const [
+              AsmrOnePlaylist(
+                id: 'other-source',
+                name: '来自其他源',
+                userName: 'listener',
+              ),
+            ];
+      await works.upsertSourceWork(
+        const SourceWork(
+          sourceKey: 'eara',
+          sourceId: 'eara-17',
+          rj: 'RJ001234',
+          title: 'Eara work',
+        ),
+      );
+      await works.upsertSourceWork(
+        const SourceWork(
+          sourceKey: 'asmr-one',
+          sourceId: '17',
+          rj: 'RJ001234',
+          title: 'ASMR.ONE work',
+        ),
+      );
+
+      final added = await account.setEaraFavorite('RJ001234', true);
+
+      expect(added, isTrue);
+      expect((await works.getWork('RJ001234'))!.localFavoriteSources, {'eara'});
+      expect(requests.map((request) => request.url.path), [
+        '/api/playlist/add-works-to-playlist',
+      ]);
+      expect(jsonDecode(requests.last.body), {
+        'id': 'other-source',
+        'works': ['17'],
+      });
+      account.dispose();
+    },
+  );
+
+  test(
+    'Eara favorite does not query membership or add twice when already synced',
+    () async {
+      final requests = <http.Request>[];
+      final account =
+          controller(
+              repository: AsmrOneRepository(
+                baseUri: Uri.parse('https://api.test'),
+                client: MockClient((request) async {
+                  requests.add(request);
+                  if (request.url.path ==
+                      '/api/playlist/add-works-to-playlist') {
+                    return http.Response('{"success":true}', 200);
+                  }
+                  return http.Response('unexpected request', 500);
+                }),
+              ),
+            )
+            ..token = 'session-token'
+            ..userName = 'listener'
+            ..cloudPlaylists = const [
+              AsmrOnePlaylist(
+                id: 'other-source',
+                name: '来自其他源',
+                userName: 'listener',
+              ),
+            ];
+      await works.upsertSourceWork(
+        const SourceWork(
+          sourceKey: 'eara',
+          sourceId: 'eara-19',
+          rj: 'RJ001236',
+          title: 'Eara work',
+        ),
+      );
+      await works.upsertSourceWork(
+        const SourceWork(
+          sourceKey: 'asmr-one',
+          sourceId: '19',
+          rj: 'RJ001236',
+          title: 'ASMR.ONE work',
+        ),
+      );
+
+      expect(await account.setEaraFavorite('RJ001236', true), isTrue);
+      expect(await account.setEaraFavorite('RJ001236', true), isFalse);
+
+      expect(requests.map((request) => request.url.path), [
+        '/api/playlist/add-works-to-playlist',
+      ]);
+      account.dispose();
+    },
+  );
+
+  test(
+    'Eara favorite remains local and silent when cloud lookup fails',
+    () async {
+      final account = controller(
+        repository: AsmrOneRepository(
+          baseUri: Uri.parse('https://api.test'),
+          client: MockClient((_) async => http.Response('offline', 503)),
+        ),
+      )..token = 'session-token';
+      await works.upsertSourceWork(
+        const SourceWork(
+          sourceKey: 'eara',
+          sourceId: 'eara-18',
+          rj: 'RJ001235',
+          title: 'Offline Eara work',
+        ),
+      );
+
+      final added = await account.setEaraFavorite('RJ001235', true);
+
+      expect(added, isFalse);
+      expect((await works.getWork('RJ001235'))!.localFavoriteSources, {'eara'});
+      account.dispose();
+    },
+  );
+
+  test(
+    'ASMR.ONE favorite is persisted locally before official sync can fail',
+    () async {
+      final account =
+          controller(
+              repository: AsmrOneRepository(
+                baseUri: Uri.parse('https://api.test'),
+                client: MockClient((_) async => http.Response('offline', 503)),
+              ),
+            )
+            ..token = 'session-token'
+            ..userName = 'listener'
+            ..cloudPlaylists = const [
+              AsmrOnePlaylist(
+                id: 'liked',
+                name: '__SYS_PLAYLIST_LIKED',
+                userName: 'listener',
+              ),
+            ];
+      await works.upsertSourceWork(
+        const SourceWork(
+          sourceKey: 'asmr-one',
+          sourceId: '19',
+          rj: 'RJ001236',
+          title: 'ASMR.ONE work',
+        ),
+      );
+
+      expect(await account.setAsmrOneFavorite('RJ001236', true), isFalse);
+
+      expect((await works.getWork('RJ001236'))!.localFavoriteSources, {
+        'local',
+      });
+      account.dispose();
+    },
+  );
+
+  test(
+    'ASMR.ONE favorite writes marked progress for the official review collection',
+    () async {
+      final requests = <http.Request>[];
+      final account = controller(
+        repository: AsmrOneRepository(
+          baseUri: Uri.parse('https://api.test'),
+          client: MockClient((request) async {
+            requests.add(request);
+            return http.Response('{}', 200);
+          }),
+        ),
+      )..token = 'session-token';
+      await works.upsertSourceWork(
+        const SourceWork(
+          sourceKey: 'asmr-one',
+          sourceId: '27',
+          rj: 'RJ001237',
+          title: 'Cloud favourite',
+        ),
+      );
+
+      expect(await account.setAsmrOneFavorite('RJ001237', true), isTrue);
+      expect(requests.map((request) => request.url.path), ['/api/review']);
+      expect(requests.single.method, 'PUT');
+      expect(jsonDecode(requests.single.body), {
+        'work_id': 27,
+        'progress': 'marked',
+      });
+      expect(
+        (await works.getWork('RJ001237'))!.localFavoriteSources,
+        contains('local'),
+      );
+      expect(account.hasOfficialFavourite('RJ001237'), isTrue);
+      account.dispose();
+    },
+  );
+
+  test(
+    'official favourite can be removed without removing local favorite',
+    () async {
+      final requests = <http.Request>[];
+      final account = controller(
+        repository: AsmrOneRepository(
+          baseUri: Uri.parse('https://api.test'),
+          client: MockClient((request) async {
+            requests.add(request);
+            return http.Response('{}', 200);
+          }),
+        ),
+      )..token = 'session-token';
+      await works.upsertSourceWork(
+        const SourceWork(
+          sourceKey: 'asmr-one',
+          sourceId: '29',
+          rj: 'RJ001239',
+          title: 'Official folder only',
+        ),
+      );
+      await works.setFavorite('RJ001239', true, sourceKey: 'local');
+
+      expect(
+        await account.setAsmrOneOfficialFavourite('RJ001239', true),
+        isTrue,
+      );
+      expect(
+        await account.setAsmrOneOfficialFavourite('RJ001239', false),
+        isTrue,
+      );
+
+      expect(requests.map((request) => request.method), ['PUT', 'DELETE']);
+      expect(requests.map((request) => request.url.path), [
+        '/api/review',
+        '/api/review',
+      ]);
+      expect(jsonDecode(requests.first.body), {
+        'work_id': 29,
+        'progress': 'marked',
+      });
+      expect(account.hasOfficialFavourite('RJ001239'), isFalse);
+      expect(
+        (await works.getWork('RJ001239'))!.localFavoriteSources,
+        contains('local'),
+      );
+      account.dispose();
+    },
+  );
+
+  test(
+    'unfavoriting preserves a personal review in official favourites',
+    () async {
+      final requests = <http.Request>[];
+      final account = controller(
+        repository: AsmrOneRepository(
+          baseUri: Uri.parse('https://api.test'),
+          client: MockClient((request) async {
+            requests.add(request);
+            return http.Response('{}', 200);
+          }),
+        ),
+      )..token = 'session-token';
+      await works.upsertSourceWork(
+        const SourceWork(
+          sourceKey: 'asmr-one',
+          sourceId: '28',
+          rj: 'RJ001238',
+          title: 'Reviewed cloud work',
+        ),
+      );
+      await works.setFavorite('RJ001238', true);
+      await works.setPersonalReview(
+        'RJ001238',
+        rating: 4,
+        reviewText: 'Keep this note.',
+      );
+
+      expect(await account.setAsmrOneFavorite('RJ001238', false), isTrue);
+
+      expect(jsonDecode(requests.single.body), {
+        'work_id': 28,
+        'progress': null,
+      });
+      final work = await works.getWork('RJ001238');
+      expect(work!.localFavoriteSources, isNot(contains('local')));
+      expect(work.personalReview, 'Keep this note.');
+      account.dispose();
+    },
+  );
+
+  test('personal reviews import and save with ASMR.ONE', () async {
+    final requests = <http.Request>[];
+    final account = controller(
+      repository: AsmrOneRepository(
+        baseUri: Uri.parse('https://api.test'),
+        client: MockClient((request) async {
+          requests.add(request);
+          if (request.url.path == '/api/review' && request.method == 'GET') {
+            return http.Response(
+              jsonEncode({
+                'works': [
+                  {
+                    'id': 1234,
+                    'original_workno': 'RJ001234',
+                    'title': 'Reviewed work',
+                    'rating': 4.5,
+                    'review_text': 'Good atmosphere.',
+                  },
+                ],
+                'pagination': {
+                  'currentPage': 1,
+                  'pageSize': 100,
+                  'totalCount': 1,
+                },
+              }),
+              200,
+            );
+          }
+          return http.Response('{}', 200);
+        }),
+      ),
+    )..token = 'session-token';
+
+    await account.syncPersonalReviews();
+    final imported = await works.getWork('RJ001234');
+    expect(imported?.personalRating, 4.5);
+    expect(imported?.personalReview, 'Good atmosphere.');
+
+    final synced = await account.setPersonalReview(
+      'RJ001234',
+      rating: 3.5,
+      reviewText: 'Still a good listen.',
+    );
+    expect(synced, isTrue);
+    expect((await works.getWork('RJ001234'))?.personalRating, 3.5);
+    expect(requests.map((request) => request.method), ['GET', 'PUT']);
+    expect(jsonDecode(requests.last.body), {
+      'work_id': 1234,
+      'rating': 3.5,
+      'review_text': 'Still a good listen.',
+      'progress': null,
+    });
+    account.dispose();
+  });
+
+  test(
+    'editing an official favorite review keeps it in the review collection',
+    () async {
+      final requests = <http.Request>[];
+      final account = controller(
+        repository: AsmrOneRepository(
+          baseUri: Uri.parse('https://api.test'),
+          client: MockClient((request) async {
+            requests.add(request);
+            return http.Response('{}', 200);
+          }),
+        ),
+      )..token = 'session-token';
+      await works.upsertSourceWork(
+        const SourceWork(
+          sourceKey: 'asmr-one',
+          sourceId: '38',
+          rj: 'RJ001238',
+          title: 'Reviewed official favorite',
+        ),
+      );
+
+      await account.setAsmrOneOfficialFavourite('RJ001238', true);
+      await account.setPersonalReview(
+        'RJ001238',
+        rating: 4,
+        reviewText: 'Still a favorite.',
+      );
+
+      expect(jsonDecode(requests.last.body), {
+        'work_id': 38,
+        'rating': 4,
+        'review_text': 'Still a favorite.',
+        'progress': 'marked',
+      });
+      account.dispose();
+    },
+  );
+
+  test(
+    'cloud favorites load unfiltered review-route results from every page',
+    () async {
+      final loadedFavouritePages = <int>[];
+      final favouriteFilters = <String?>[];
+      final loadedPlaylistPages = <int>[];
+      final account =
+          controller(
+              repository: AsmrOneRepository(
+                baseUri: Uri.parse('https://api.test'),
+                client: MockClient((request) async {
+                  if (request.url.path == '/api/playlist/get-playlists') {
+                    final page = int.parse(
+                      request.url.queryParameters['page']!,
+                    );
+                    loadedPlaylistPages.add(page);
+                    return http.Response(
+                      jsonEncode({
+                        'playlists': [
+                          page == 1
+                              ? {
+                                  'id': 'night',
+                                  'name': 'Night sounds',
+                                  'userName': 'listener',
+                                }
+                              : {
+                                  'id': 'liked',
+                                  'name': '__SYS_PLAYLIST_LIKED',
+                                  'userName': 'listener',
+                                },
+                        ],
+                        'pagination': {
+                          'currentPage': page,
+                          'pageSize': 100,
+                          'totalCount': 101,
+                        },
+                      }),
+                      200,
+                    );
+                  }
+                  if (request.url.path == '/api/review') {
+                    final page = int.parse(
+                      request.url.queryParameters['page']!,
+                    );
+                    loadedFavouritePages.add(page);
+                    favouriteFilters.add(request.url.queryParameters['filter']);
+                    return http.Response(
+                      jsonEncode({
+                        'works': [
+                          {
+                            'id': page == 1 ? 801 : 802,
+                            'original_workno': page == 1
+                                ? 'RJ008001'
+                                : 'RJ008002',
+                            'title': page == 1
+                                ? 'First favorite'
+                                : 'Last favorite',
+                            'rating': page == 1 ? 4.5 : null,
+                            'review_text': page == 1 ? 'A cloud review' : null,
+                            if (page == 2) 'progress': 'listening',
+                          },
+                        ],
+                        'pagination': {
+                          'currentPage': page,
+                          'pageSize': 20,
+                          'totalCount': 21,
+                        },
+                      }),
+                      200,
+                    );
+                  }
+                  return http.Response('{}', 200);
+                }),
+              ),
+            )
+            ..token = 'session-token'
+            ..userName = 'listener';
+
+      await works.cacheAccountPlaylists('asmr-one', [
+        {
+          'playlist_id': 'night',
+          'name': 'Night sounds',
+          'metadata_json':
+              '{"id":"night","name":"Night sounds","userName":"listener"}',
+        },
+      ]);
+      await account.loadCloudPlaylists();
+
+      expect(account.selectedCloudPlaylistId, '__OFFICIAL_FAVOURITES__');
+      expect(account.cloudPlaylists.map((playlist) => playlist.id), [
+        'night',
+        'liked',
+      ]);
+      expect(loadedPlaylistPages, [1, 2]);
+      expect(loadedFavouritePages, [1, 2]);
+      expect(favouriteFilters, [null, null]);
+      expect(account.cloudPlaylistWorks.map((work) => work.rj).toList(), [
+        'RJ008001',
+        'RJ008002',
+      ]);
+      expect(account.cloudPlaylistWorks.first.personalRating, 4.5);
+      expect(account.cloudPlaylistWorks.first.personalReview, 'A cloud review');
       account.dispose();
     },
   );

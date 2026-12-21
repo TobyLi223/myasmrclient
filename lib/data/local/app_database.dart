@@ -31,7 +31,7 @@ class AppDatabase {
     final database = await factory.openDatabase(
       path,
       options: OpenDatabaseOptions(
-        version: 9,
+        version: 10,
         onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON'),
         onCreate: (db, version) async {
           await db.execute('''
@@ -92,6 +92,8 @@ class AppDatabase {
               rj TEXT PRIMARY KEY REFERENCES works(rj) ON DELETE CASCADE,
               is_favorite INTEGER NOT NULL DEFAULT 1,
               notes TEXT,
+              personal_rating REAL,
+              personal_review TEXT,
               favorited_at TEXT,
               updated_at TEXT,
               listening_state TEXT NOT NULL DEFAULT 'marked'
@@ -245,6 +247,14 @@ class AppDatabase {
           if (oldVersion < 9) {
             await db.execute(
               'ALTER TABLE account_playlists ADD COLUMN works_cached_at TEXT',
+            );
+          }
+          if (oldVersion < 10) {
+            await db.execute(
+              'ALTER TABLE saved_state ADD COLUMN personal_rating REAL',
+            );
+            await db.execute(
+              'ALTER TABLE saved_state ADD COLUMN personal_review TEXT',
             );
           }
         },

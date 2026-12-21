@@ -2,13 +2,15 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../../app/developer_log.dart';
 import '../../data/local/work_repository.dart';
 import '../../data/remote/asmr_one_repository.dart';
 import '../../data/remote/eara_repository.dart';
 import '../account/asmr_one_account_controller.dart';
+import '../../domain/card_tag_category.dart';
 import '../../domain/source_work.dart';
+import '../../domain/track_node.dart';
 import '../../domain/catalog_filters.dart';
-import '../../domain/rj_number.dart';
 import '../../domain/work_card_metadata.dart';
 import '../settings/app_settings_controller.dart';
 
@@ -21,7 +23,7 @@ class DiscoverController extends ChangeNotifier {
     this.asmrOneSource,
     this.account,
     this.settings,
-    this.localSubtitleRjs = const {},
+    this.developerLogs,
   }) {
     _lastAccountToken = account?.token;
     _lastShowPopular = settings?.settings.showWeeklyPopular;
@@ -36,7 +38,7 @@ class DiscoverController extends ChangeNotifier {
   final AsmrOneRepository? asmrOneSource;
   final AsmrOneAccountController? account;
   final AppSettingsController? settings;
-  final Set<String> localSubtitleRjs;
+  final DeveloperLogService? developerLogs;
   String selectedSource = 'eara';
   DiscoverHomePage selectedHomePage = DiscoverHomePage.warehouse;
   List<SourceWork> results = const [];
@@ -77,6 +79,11 @@ class DiscoverController extends ChangeNotifier {
   int _nextJapaneseOffset = 0;
   bool _hasNextPage = true;
   bool isLoadingMore = false;
+  static const _requestCacheDuration = Duration(seconds: 30);
+  final Map<String, Future<void>> _firstPageRequests = {};
+  final Map<String, _CachedDiscoverPage> _firstPageCache = {};
+  final Map<String, Future<SourceWork>> _openWorkRequests = {};
+  final Map<String, _CachedSourceWork> _openWorkCache = {};
   bool get hasNextPage => _hasNextPage;
   String get query => _queries[selectedHomePage] ?? '';
   CatalogFilters get filters =>
@@ -155,12 +162,13 @@ class DiscoverController extends ChangeNotifier {
     } else if (!(settings?.settings.showPersonalizedRecommendations ?? true)) {
       _personalizedInitialized = true;
     }
-    await _loadFirstPage();
+    await _loadFirstPage(useCache: true);
   }
 
   Future<void> selectHomePage(DiscoverHomePage page) async {
     if (selectedHomePage == page) return;
     selectedHomePage = page;
+    _log('主页分区切换 source=$selectedSource page=${page.name}');
     notifyListeners();
     if (page == DiscoverHomePage.popular &&
         (settings?.settings.showWeeklyPopular ?? true) &&
@@ -205,6 +213,9 @@ class DiscoverController extends ChangeNotifier {
 
   Future<void> search(String query) async {
     _queries[selectedHomePage] = query.trim();
+    _log(
+      '作品搜索 page=${selectedHomePage.name} queryLength=${query.trim().length}',
+    );
     switch (selectedHomePage) {
       case DiscoverHomePage.warehouse:
         await _loadFirstPage();
@@ -220,6 +231,11 @@ class DiscoverController extends ChangeNotifier {
 
   Future<void> setFilters(CatalogFilters value) async {
     _pageFilters[selectedHomePage] = value;
+    _log(
+      '目录筛选变更 page=${selectedHomePage.name} '
+      'sort=${value.sort.apiKey} direction=${value.direction.apiKey} '
+      'subtitle=${value.hasSubtitle} translationOnly=${value.translationOnly}',
+    );
     switch (selectedHomePage) {
       case DiscoverHomePage.warehouse:
         await _loadFirstPage();
@@ -287,10 +303,58 @@ class DiscoverController extends ChangeNotifier {
     }
   }
 
-  Future<void> _loadFirstPage() async {
+  Future<void> _loadFirstPage({bool useCache = false}) {
     final sourceKey = selectedSource;
     final query = _queries[DiscoverHomePage.warehouse]!;
     final pageFilters = _pageFilters[DiscoverHomePage.warehouse]!;
+    final cacheKey = _firstPageCacheKey(
+      sourceKey: sourceKey,
+      query: query,
+      filters: pageFilters,
+    );
+    final now = DateTime.now();
+    final cached = _firstPageCache[cacheKey];
+    if (useCache &&
+        cached != null &&
+        now.difference(cached.loadedAt) <= _requestCacheDuration) {
+      results = cached.page.items;
+      _nextAsmrOnePage = cached.page.nextAsmrOnePage;
+      _nextJapaneseOffset = cached.page.nextJapaneseOffset;
+      _hasNextPage = cached.page.hasNextPage;
+      isLoading = false;
+      isLoadingMore = false;
+      error = null;
+      retryAction = null;
+      _log('信息流首屏缓存命中 source=$sourceKey works=${cached.page.items.length}');
+      notifyListeners();
+      return Future<void>.value();
+    }
+    final pending = _firstPageRequests[cacheKey];
+    if (pending != null) return pending;
+
+    late final Future<void> request;
+    request =
+        _fetchFirstPage(
+          sourceKey: sourceKey,
+          query: query,
+          pageFilters: pageFilters,
+          cacheKey: cacheKey,
+        ).whenComplete(() {
+          if (identical(_firstPageRequests[cacheKey], request)) {
+            _firstPageRequests.remove(cacheKey);
+          }
+        });
+    _firstPageRequests[cacheKey] = request;
+    return request;
+  }
+
+  Future<void> _fetchFirstPage({
+    required String sourceKey,
+    required String query,
+    required CatalogFilters pageFilters,
+    required String cacheKey,
+  }) async {
+    final stopwatch = Stopwatch()..start();
     final isSearch = query.isNotEmpty;
     final generation = ++_requestGeneration;
     _nextAsmrOnePage = 1;
@@ -300,6 +364,10 @@ class DiscoverController extends ChangeNotifier {
     isLoading = true;
     error = null;
     retryAction = () => _loadFirstPage();
+    _log(
+      '信息流首屏请求开始 source=$sourceKey search=$isSearch '
+      'queryLength=${query.length} sort=${pageFilters.sort.apiKey}',
+    );
     notifyListeners();
     try {
       var asmrPage = 1;
@@ -328,10 +396,40 @@ class DiscoverController extends ChangeNotifier {
       if (_isCurrentRequest(generation, sourceKey)) {
         results = matchingWorks;
         retryAction = null;
+        _firstPageCache[cacheKey] = _CachedDiscoverPage(
+          page: _DiscoverPage(
+            items: matchingWorks,
+            nextAsmrOnePage: _nextAsmrOnePage,
+            nextJapaneseOffset: _nextJapaneseOffset,
+            hasNextPage: _hasNextPage,
+          ),
+          loadedAt: DateTime.now(),
+        );
+        if (_firstPageCache.length > 12) {
+          final oldestKey = _firstPageCache.entries
+              .reduce(
+                (first, second) =>
+                    first.value.loadedAt.isBefore(second.value.loadedAt)
+                    ? first
+                    : second,
+              )
+              .key;
+          _firstPageCache.remove(oldestKey);
+        }
+        _log(
+          '信息流首屏请求完成 source=$sourceKey '
+          'works=${matchingWorks.length} elapsedMs=${stopwatch.elapsedMilliseconds}',
+        );
       }
-    } catch (_) {
+    } catch (requestError) {
       if (_isCurrentRequest(generation, sourceKey)) {
         error = isSearch ? '搜索失败，请检查网络后重试' : '获取信息流失败，请稍后重试';
+        _log(
+          '信息流首屏请求失败 source=$sourceKey '
+          'errorType=${requestError.runtimeType} '
+          'elapsedMs=${stopwatch.elapsedMilliseconds}',
+          level: DeveloperLogLevel.warning,
+        );
       }
     } finally {
       if (_isCurrentRequest(generation, sourceKey)) {
@@ -376,7 +474,6 @@ class DiscoverController extends ChangeNotifier {
         keyword: query,
         page: append ? _nextPopularPage : 1,
         subtitle: pageFilters.hasSubtitle,
-        localSubtitledWorks: localSubtitleRjs.toList()..sort(),
       );
       if (_isCurrentShelfRequest(requestToken) &&
           shelfGeneration == _popularGeneration) {
@@ -461,7 +558,6 @@ class DiscoverController extends ChangeNotifier {
         keyword: query,
         page: append ? _nextPersonalizedPage : 1,
         subtitle: pageFilters.hasSubtitle,
-        localSubtitledWorks: localSubtitleRjs.toList()..sort(),
       );
       if (_isCurrentShelfRequest(requestToken) &&
           shelfGeneration == _personalizedGeneration) {
@@ -551,9 +647,14 @@ class DiscoverController extends ChangeNotifier {
     String sourceKey,
     CatalogFilters filters,
   ) {
-    if (sourceKey == 'eara' && filters.hasSubtitle) {
+    if (sourceKey == 'asmr-one' && filters.hasSubtitle) {
       return items
-          .where((work) => _hasLocalSubtitle(work.rj))
+          .where(
+            (work) =>
+                WorkCardMetadata.fromSourceWork(work)
+                    .valueFor(CardTagCategory.subtitle) !=
+                null,
+          )
           .toList(growable: false);
     }
     if (sourceKey == 'asmr-one' && filters.translationOnly) {
@@ -567,21 +668,13 @@ class DiscoverController extends ChangeNotifier {
   bool _shouldContinueSearchingForMatches(
     String sourceKey,
     CatalogFilters filters,
-  ) => sourceKey == 'eara'
-      ? filters.hasSubtitle
-      : sourceKey == 'asmr-one' && filters.translationOnly;
-
-  bool _hasLocalSubtitle(String rj) {
-    try {
-      return localSubtitleRjs.contains(normalizeRj(rj));
-    } on FormatException {
-      return false;
-    }
-  }
+  ) => sourceKey == 'asmr-one' && filters.translationOnly;
 
   void selectSource(String sourceKey) {
     if (selectedSource == sourceKey) return;
+    _log('作品来源切换 from=$selectedSource to=$sourceKey');
     selectedSource = sourceKey;
+    selectedHomePage = DiscoverHomePage.warehouse;
     ++_requestGeneration;
     _queries[DiscoverHomePage.warehouse] = '';
     results = const [];
@@ -644,28 +737,122 @@ class DiscoverController extends ChangeNotifier {
     }
   }
 
-  Future<SourceWork> openWork(SourceWork result) async {
+  Future<SourceWork> openWork(SourceWork result) {
+    final cacheKey = [
+      result.sourceKey,
+      result.sourceId,
+      if (result.sourceKey == 'asmr-one') asmrOneSource?.baseUri,
+      if (result.sourceKey == 'asmr-one') account?.token,
+    ].join('|');
+    final now = DateTime.now();
+    final cached = _openWorkCache[cacheKey];
+    if (cached != null &&
+        now.difference(cached.loadedAt) <= _requestCacheDuration) {
+      return Future<SourceWork>.value(cached.work);
+    }
+    final pending = _openWorkRequests[cacheKey];
+    if (pending != null) return pending;
+
+    late final Future<SourceWork> request;
+    request = _fetchOpenWork(result)
+        .then((work) {
+          _openWorkCache[cacheKey] = _CachedSourceWork(
+            work: work,
+            loadedAt: DateTime.now(),
+          );
+          if (_openWorkCache.length > 12) {
+            final oldestKey = _openWorkCache.entries
+                .reduce(
+                  (first, second) =>
+                      first.value.loadedAt.isBefore(second.value.loadedAt)
+                      ? first
+                      : second,
+                )
+                .key;
+            _openWorkCache.remove(oldestKey);
+          }
+          return work;
+        })
+        .whenComplete(() {
+          if (identical(_openWorkRequests[cacheKey], request)) {
+            _openWorkRequests.remove(cacheKey);
+          }
+        });
+    _openWorkRequests[cacheKey] = request;
+    return request;
+  }
+
+  Future<SourceWork> _fetchOpenWork(SourceWork result) async {
+    final stopwatch = Stopwatch()..start();
+    _log(
+      '作品详情请求开始 source=${result.sourceKey} '
+      'sourceId=${result.sourceId} rj=${result.rj}',
+    );
     importing.add(result.rj);
     error = null;
     notifyListeners();
     try {
-      final tracks = result.sourceKey == 'asmr-one'
-          ? await asmrOneSource!.getTracks(account?.token, result.sourceId)
-          : await source.getTracks(result.rj);
-      final detailed = result.sourceKey == 'asmr-one'
-          ? await asmrOneSource!.getWork(
-              account?.token,
-              result.sourceId,
-              tracks: tracks,
-            )
-          : result.copyWith(tracks: tracks);
+      late final SourceWork detailed;
+      if (result.sourceKey == 'asmr-one') {
+        final repository = asmrOneSource!;
+        final token = account?.token;
+        final details = await Future.wait<Object>([
+          repository.getTracks(token, result.sourceId),
+          repository.getWork(token, result.sourceId),
+        ]);
+        final tracks = details[0] as List<TrackNode>;
+        final metadata = details[1] as SourceWork;
+        detailed = metadata.copyWith(tracks: tracks);
+      } else {
+        final tracks = await source.getTracks(result.rj);
+        detailed = result.copyWith(tracks: tracks);
+      }
       await works.upsertSourceWork(detailed);
       imported.add(result.rj);
+      _log(
+        '作品详情请求完成 source=${result.sourceKey} '
+        'sourceId=${result.sourceId} tracks=${detailed.tracks.length} '
+        'elapsedMs=${stopwatch.elapsedMilliseconds}',
+      );
       return detailed;
+    } catch (requestError) {
+      _log(
+        '作品详情请求失败 source=${result.sourceKey} '
+        'sourceId=${result.sourceId} errorType=${requestError.runtimeType} '
+        'elapsedMs=${stopwatch.elapsedMilliseconds}',
+        level: DeveloperLogLevel.warning,
+      );
+      rethrow;
     } finally {
       importing.remove(result.rj);
       notifyListeners();
     }
+  }
+
+  String _firstPageCacheKey({
+    required String sourceKey,
+    required String query,
+    required CatalogFilters filters,
+  }) => [
+    sourceKey,
+    if (sourceKey == 'eara') source.backendBaseUri,
+    if (sourceKey == 'asmr-one') asmrOneSource?.baseUri,
+    query,
+    filters.sort.apiKey,
+    filters.direction.apiKey,
+    filters.hasSubtitle,
+    filters.translationOnly,
+    filters.randomSeed,
+    account?.token,
+  ].join('|');
+
+  void _log(
+    String message, {
+    DeveloperLogLevel level = DeveloperLogLevel.info,
+  }) {
+    final logs = developerLogs;
+    if (logs == null) return;
+    unawaited(logs.record(message, level: level).catchError((_) {}));
   }
 }
 
@@ -681,4 +868,18 @@ class _DiscoverPage {
   final int nextAsmrOnePage;
   final int nextJapaneseOffset;
   final bool hasNextPage;
+}
+
+class _CachedDiscoverPage {
+  const _CachedDiscoverPage({required this.page, required this.loadedAt});
+
+  final _DiscoverPage page;
+  final DateTime loadedAt;
+}
+
+class _CachedSourceWork {
+  const _CachedSourceWork({required this.work, required this.loadedAt});
+
+  final SourceWork work;
+  final DateTime loadedAt;
 }

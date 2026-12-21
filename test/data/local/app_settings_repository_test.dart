@@ -23,9 +23,7 @@ void main() {
     expect(settings.showPersonalizedRecommendations, isTrue);
     expect(settings.showSimilarWorks, isTrue);
     expect(settings.playbackQuality, 'quality');
-    expect(settings.playerStyle, 'new');
     expect(settings.globalFilterText, isEmpty);
-    expect(settings.subtitleBodySearchEnabled, isFalse);
     expect(settings.sourceServer, 'api.asmr.one');
     expect(settings.preferEffectsFolder, isFalse);
     expect(settings.preferredAudioType, 'all');
@@ -90,9 +88,7 @@ void main() {
     await repository.setShowPersonalizedRecommendations(false);
     await repository.setShowSimilarWorks(false);
     await repository.setPlaybackQuality('data-saving');
-    await repository.setPlayerStyle('compact');
     await repository.setGlobalFilterText('催眠 -sample');
-    await repository.setSubtitleBodySearchEnabled(true);
     await repository.setSourceServer('api.asmr-200.com');
     await repository.setPreferEffectsFolder(true);
     await repository.setPreferredAudioType('flac');
@@ -105,9 +101,7 @@ void main() {
     expect(restored.showPersonalizedRecommendations, isFalse);
     expect(restored.showSimilarWorks, isFalse);
     expect(restored.playbackQuality, 'data-saving');
-    expect(restored.playerStyle, 'compact');
     expect(restored.globalFilterText, '催眠 -sample');
-    expect(restored.subtitleBodySearchEnabled, isTrue);
     expect(restored.sourceServer, 'api.asmr-200.com');
     expect(restored.preferEffectsFolder, isTrue);
     expect(restored.preferredAudioType, 'flac');
@@ -151,8 +145,6 @@ void main() {
     expect(settings.showPersonalizedRecommendations, isTrue);
     expect(settings.showSimilarWorks, isTrue);
     expect(settings.playbackQuality, 'quality');
-    expect(settings.playerStyle, 'new');
-    expect(settings.subtitleBodySearchEnabled, isFalse);
     expect(settings.sourceServer, 'api.asmr.one');
     expect(settings.preferEffectsFolder, isFalse);
     expect(settings.preferredAudioType, 'all');
@@ -184,9 +176,7 @@ void main() {
       await controller.setShowPersonalizedRecommendations(false);
       await controller.setShowSimilarWorks(false);
       await controller.setPlaybackQuality('ultra');
-      await controller.setPlayerStyle('classic');
       await controller.setGlobalFilterText(' filter ');
-      await controller.setSubtitleBodySearchEnabled(true);
       await controller.setSourceServer('api.asmr-300.com');
       await controller.setPreferEffectsFolder(true);
       await controller.setPreferredAudioType('wav');
@@ -198,9 +188,7 @@ void main() {
       expect(controller.settings.showPersonalizedRecommendations, isFalse);
       expect(controller.settings.showSimilarWorks, isFalse);
       expect(controller.settings.playbackQuality, 'quality');
-      expect(controller.settings.playerStyle, 'new');
       expect(controller.settings.globalFilterText, ' filter ');
-      expect(controller.settings.subtitleBodySearchEnabled, isTrue);
       expect(controller.settings.sourceServer, 'api.asmr-300.com');
       expect(controller.settings.preferEffectsFolder, isTrue);
       expect(controller.settings.preferredAudioType, 'wav');
@@ -210,7 +198,6 @@ void main() {
       expect(restored.contentLanguage, 'all');
       expect(restored.defaultCloudPlaylistId, 'playlist-7');
       expect(restored.playbackQuality, 'quality');
-      expect(restored.playerStyle, 'new');
 
       await database.close();
     },

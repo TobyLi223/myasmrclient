@@ -170,4 +170,98 @@ void main() {
     settings.dispose();
     await tester.runAsync(database.close);
   });
+
+  testWidgets('saved screen keeps reviews in a compact side button', (
+    tester,
+  ) async {
+    final database = (await tester.runAsync(
+      () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
+    ))!;
+    final works = WorkRepository(database: database);
+    final library = LibraryController(works: works);
+    final account = AsmrOneAccountController(
+      repository: AsmrOneRepository(
+        baseUri: Uri.parse('https://api.test'),
+        client: MockClient((_) async => throw StateError('unexpected request')),
+      ),
+      sessionStore: _MemoryTokenStore(),
+      works: works,
+      database: database,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SavedScreen(controller: library, account: account),
+        ),
+      ),
+    );
+
+    expect(find.text('本地收藏'), findsNWidgets(2));
+    expect(find.text('云端收藏'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('saved-reviews-shortcut')),
+      findsOneWidget,
+    );
+    expect(find.text('账号歌单'), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('saved-reviews-shortcut')));
+    await tester.pump();
+    expect(find.text('我的评价'), findsOneWidget);
+
+    account.dispose();
+    library.dispose();
+    await tester.runAsync(database.close);
+  });
+
+  testWidgets('cloud favorites picker combines official folder and playlists', (
+    tester,
+  ) async {
+    final database = (await tester.runAsync(
+      () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
+    ))!;
+    final works = WorkRepository(database: database);
+    final library = LibraryController(works: works);
+    final account =
+        AsmrOneAccountController(
+            repository: AsmrOneRepository(
+              baseUri: Uri.parse('https://api.test'),
+              client: MockClient(
+                (_) async => throw StateError('unexpected request'),
+              ),
+            ),
+            sessionStore: _MemoryTokenStore(),
+            works: works,
+            database: database,
+          )
+          ..token = 'session-token'
+          ..showCloudPlaylists = true
+          ..cloudPlaylists = const [
+            AsmrOnePlaylist(
+              id: 'liked',
+              name: '__SYS_PLAYLIST_LIKED',
+              worksCount: 3,
+            ),
+            AsmrOnePlaylist(id: 'night', name: 'Night sounds', worksCount: 8),
+          ]
+          ..selectedCloudPlaylistId =
+              AsmrOneAccountController.officialFavouritesFolderId;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SavedScreen(controller: library, account: account),
+        ),
+      ),
+    );
+
+    expect(find.text('云端收藏'), findsNWidgets(2));
+    await tester.tap(find.byType(DropdownButtonFormField<String>));
+    await tester.pumpAndSettle();
+    expect(find.text('我的收藏（0）'), findsNWidgets(2));
+    expect(find.text('我喜欢的（3）'), findsOneWidget);
+    expect(find.text('Night sounds（8）'), findsOneWidget);
+
+    account.dispose();
+    library.dispose();
+    await tester.runAsync(database.close);
+  });
 }

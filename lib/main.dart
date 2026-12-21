@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'app/asmr_app.dart';
@@ -6,9 +7,15 @@ import 'features/player/audio_playback_service.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   await JustAudioPlaybackService.initializeProduction();
   try {
     final dependencies = await createProductionDependencies();
+    final developerLogs = dependencies.developerLogs;
+    developerLogs?.installFlutterErrorHandler();
+    if (developerLogs != null) {
+      await developerLogs.record('应用启动');
+    }
     runApp(AsmrApp(dependencies: dependencies));
   } catch (error) {
     runApp(AsmrStartupError(error: error));

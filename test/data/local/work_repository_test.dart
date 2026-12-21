@@ -161,49 +161,85 @@ void main() {
     expect(playback.updatedAt, savedAt);
   });
 
-  test('favorite listening state filters locally and un-favorite disappears', () async {
-    for (final item in [
-      ('RJ001001', 'First'),
-      ('RJ001002', 'Second'),
-      ('RJ001003', 'Third'),
-    ]) {
-      await repository.upsertSourceWork(
-        SourceWork(
-          sourceKey: 'asmr-one',
-          sourceId: item.$1,
-          rj: item.$1,
-          title: item.$2,
-        ),
-      );
-      await repository.setFavorite(item.$1, true);
-    }
-    await repository.setListeningState(
-      'RJ001002',
-      ListeningState.listened,
-    );
-    await repository.setListeningState('RJ001003', ListeningState.replay);
-    await repository.setFavorite('RJ001001', false);
+  test(
+    'favorite listening state filters locally and un-favorite disappears',
+    () async {
+      for (final item in [
+        ('RJ001001', 'First'),
+        ('RJ001002', 'Second'),
+        ('RJ001003', 'Third'),
+      ]) {
+        await repository.upsertSourceWork(
+          SourceWork(
+            sourceKey: 'asmr-one',
+            sourceId: item.$1,
+            rj: item.$1,
+            title: item.$2,
+          ),
+        );
+        await repository.setFavorite(item.$1, true);
+      }
+      await repository.setListeningState('RJ001002', ListeningState.listened);
+      await repository.setListeningState('RJ001003', ListeningState.replay);
+      await repository.setFavorite('RJ001001', false);
 
-    expect(
-      (await repository.listSaved()).map((work) => work.rj).toSet(),
-      {'RJ001002', 'RJ001003'},
+      expect((await repository.listSaved()).map((work) => work.rj).toSet(), {
+        'RJ001002',
+        'RJ001003',
+      });
+      expect(
+        (await repository.listSaved(listeningState: ListeningState.listened))
+            .map((work) => work.rj),
+        ['RJ001002'],
+      );
+      expect(
+        (await repository.getWork('RJ001002'))!.listeningState,
+        ListeningState.listened,
+      );
+      await repository.setFavorite('RJ001001', true);
+      expect(
+        (await repository.getWork('RJ001001'))!.listeningState,
+        ListeningState.marked,
+      );
+      expect(await repository.listSaved(), hasLength(3));
+    },
+  );
+
+  test('stores a personal rating and review with the saved favorite', () async {
+    await repository.upsertSourceWork(
+      sourceWork(sourceKey: 'asmr-one', sourceId: '101'),
     );
-    expect(
-      (await repository.listSaved(
-        listeningState: ListeningState.listened,
-      )).map((work) => work.rj),
-      ['RJ001002'],
+    await repository.setFavorite('RJ001234', true);
+
+    await repository.setPersonalReview(
+      'RJ001234',
+      rating: 4.5,
+      reviewText: 'Warm performance and clean recording.',
     );
-    expect(
-      (await repository.getWork('RJ001002'))!.listeningState,
-      ListeningState.listened,
+
+    final work = (await repository.getWork('RJ001234'))!;
+    expect(work.personalRating, 4.5);
+    expect(work.personalReview, 'Warm performance and clean recording.');
+  });
+
+  test('personal reviews are listed separately from favorite works', () async {
+    await repository.upsertSourceWork(
+      sourceWork(sourceKey: 'asmr-one', sourceId: '234'),
     );
-    await repository.setFavorite('RJ001001', true);
-    expect(
-      (await repository.getWork('RJ001001'))!.listeningState,
-      ListeningState.marked,
+    await repository.upsertSourceWork(
+      sourceWork(sourceKey: 'asmr-one', sourceId: '235', rj: 'RJ001235'),
     );
-    expect(await repository.listSaved(), hasLength(3));
+    await repository.setPersonalReview(
+      'RJ001234',
+      rating: 4,
+      reviewText: 'Excellent mix.',
+    );
+    await repository.setFavorite('RJ001235', true);
+
+    expect((await repository.listPersonalReviews()).map((work) => work.rj), [
+      'RJ001234',
+    ]);
+    expect((await repository.listSaved()).map((work) => work.rj), ['RJ001235']);
   });
 
   test('saved sorting reads Kikoeru metadata fields', () async {
@@ -218,11 +254,7 @@ void main() {
         'Higher rating',
         '{"userRating":5,"release":"2024-01-01","review_count":40,"dl_count":500,"nsfw":1}',
       ),
-      (
-        'RJ001103',
-        'Missing metadata',
-        '{}',
-      ),
+      ('RJ001103', 'Missing metadata', '{}'),
     ];
     for (final item in works) {
       await repository.upsertSourceWork(
@@ -260,50 +292,53 @@ void main() {
     );
   });
 
-  test('local collections retain RJ membership and count only favorites', () async {
-    await repository.upsertSourceWork(
-      sourceWork(sourceKey: 'asmr-one', sourceId: '101', rj: 'RJ001234'),
-    );
-    await repository.upsertSourceWork(
-      sourceWork(sourceKey: 'asmr-one', sourceId: '102', rj: 'RJ005678'),
-    );
-    await repository.setFavorite('RJ001234', true);
-    await repository.setFavorite('RJ005678', true);
-    final collectionId = await repository.createSavedCollection('通勤');
-    await repository.setSavedCollectionMembership(
-      collectionId,
-      'rj001234',
-      true,
-    );
-    await repository.setSavedCollectionMembership(
-      collectionId,
-      'RJ001234',
-      true,
-    );
+  test(
+    'local collections retain RJ membership and count only favorites',
+    () async {
+      await repository.upsertSourceWork(
+        sourceWork(sourceKey: 'asmr-one', sourceId: '101', rj: 'RJ001234'),
+      );
+      await repository.upsertSourceWork(
+        sourceWork(sourceKey: 'asmr-one', sourceId: '102', rj: 'RJ005678'),
+      );
+      await repository.setFavorite('RJ001234', true);
+      await repository.setFavorite('RJ005678', true);
+      final collectionId = await repository.createSavedCollection('通勤');
+      await repository.setSavedCollectionMembership(
+        collectionId,
+        'rj001234',
+        true,
+      );
+      await repository.setSavedCollectionMembership(
+        collectionId,
+        'RJ001234',
+        true,
+      );
 
-    expect(await repository.countSavedWorks(), 2);
-    expect(
-      (await repository.listSaved(collectionId: collectionId))
-          .map((work) => work.rj),
-      ['RJ001234'],
-    );
-    expect((await repository.listSavedCollections()).single.workCount, 1);
-    expect(
-      (await repository.listSavedCollectionIds(['RJ001234']))['RJ001234'],
-      {collectionId},
-    );
+      expect(await repository.countSavedWorks(), 2);
+      expect(
+        (await repository.listSaved(collectionId: collectionId))
+            .map((work) => work.rj),
+        ['RJ001234'],
+      );
+      expect((await repository.listSavedCollections()).single.workCount, 1);
+      expect(
+        (await repository.listSavedCollectionIds(['RJ001234']))['RJ001234'],
+        {collectionId},
+      );
 
-    await repository.setFavorite('RJ001234', false);
-    expect((await repository.listSavedCollections()).single.workCount, 0);
-    await repository.setFavorite('RJ001234', true);
-    expect((await repository.listSavedCollections()).single.workCount, 1);
+      await repository.setFavorite('RJ001234', false);
+      expect((await repository.listSavedCollections()).single.workCount, 0);
+      await repository.setFavorite('RJ001234', true);
+      expect((await repository.listSavedCollections()).single.workCount, 1);
 
-    await repository.renameSavedCollection(collectionId, '休息');
-    expect((await repository.listSavedCollections()).single.name, '休息');
-    await repository.deleteSavedCollection(collectionId);
-    expect(await repository.listSavedCollections(), isEmpty);
-    expect(await repository.listSaved(collectionId: collectionId), isEmpty);
-  });
+      await repository.renameSavedCollection(collectionId, '休息');
+      expect((await repository.listSavedCollections()).single.name, '休息');
+      await repository.deleteSavedCollection(collectionId);
+      expect(await repository.listSavedCollections(), isEmpty);
+      expect(await repository.listSaved(collectionId: collectionId), isEmpty);
+    },
+  );
 
   test(
     'replaces tracks for one source work without affecting another',

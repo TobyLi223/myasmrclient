@@ -1,4 +1,4 @@
-import 'dart:convert';
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -6,6 +6,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
+import '../../data/remote/api_http_client.dart';
+import '../../domain/text_content.dart';
 import '../../domain/media_kind.dart';
 import '../../domain/track_node.dart';
 import 'media_file_service.dart';
@@ -19,12 +21,16 @@ class TextDocumentViewerScreen extends StatefulWidget {
     this.client,
     this.headers = const {},
     this.playback,
+    this.connectSendTimeout = defaultApiConnectSendTimeout,
+    this.receiveTimeout = defaultApiReceiveTimeout,
   });
 
   final TrackNode track;
   final http.Client? client;
   final Map<String, String> headers;
   final PlaybackController? playback;
+  final Duration connectSendTimeout;
+  final Duration receiveTimeout;
 
   @override
   State<TextDocumentViewerScreen> createState() =>
@@ -41,46 +47,134 @@ class _TextDocumentViewerScreenState extends State<TextDocumentViewerScreen> {
   }
 
   Future<String> _load() async {
+    const maxBytes = 8 * 1024 * 1024;
     final rawUrl = widget.track.streamUrl ?? widget.track.downloadUrl;
     if (rawUrl == null) throw const FormatException('没有可读取的文件地址');
     final uri = Uri.tryParse(rawUrl);
-    if (uri == null || !uri.hasScheme || !uri.hasAuthority) {
+    if (uri == null || !uri.hasScheme) {
+      throw const FormatException('文件地址无效');
+    }
+    if (uri.scheme.toLowerCase() == 'file') {
+      final bytes = await File.fromUri(uri).readAsBytes();
+      if (bytes.length > maxBytes) {
+        throw const FormatException('文档超过 8 MB，暂不支持直接预览');
+      }
+      return _decodeContent(
+        bytes,
+        fileName: uri.pathSegments.isEmpty ? null : uri.pathSegments.last,
+      );
+    }
+    if (!uri.hasAuthority ||
+        (uri.scheme.toLowerCase() != 'http' &&
+            uri.scheme.toLowerCase() != 'https')) {
       throw const FormatException('文件地址无效');
     }
     final client = widget.client ?? http.Client();
     final ownsClient = widget.client == null;
+    final timeoutClient = ApiTimeoutClient(
+      client,
+      connectSendTimeout: widget.connectSendTimeout,
+      receiveTimeout: widget.receiveTimeout,
+    );
     try {
+      return await _loadRemoteDocument(
+        timeoutClient,
+        uri,
+        maxBytes,
+      ).timeout(widget.connectSendTimeout + widget.receiveTimeout);
+    } finally {
+      if (ownsClient) timeoutClient.close();
+    }
+  }
+
+  Future<String> _loadRemoteDocument(
+    http.Client client,
+    Uri originalUri,
+    int maxBytes,
+  ) async {
+    var uri = originalUri;
+    var headers = {...mediaRequestHeaders(uri), ...widget.headers};
+    late http.StreamedResponse response;
+    for (var redirectCount = 0; redirectCount <= 5; redirectCount++) {
       final request = http.Request('GET', uri)
-        ..headers.addAll({...mediaRequestHeaders(uri), ...widget.headers});
-      final response = await client.send(request);
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        throw HttpException('服务器返回 ${response.statusCode}');
+        ..followRedirects = false
+        ..headers.addAll(headers);
+      response = await client.send(request);
+      if (!const {301, 302, 303, 307, 308}.contains(response.statusCode)) {
+        break;
       }
-      const maxBytes = 8 * 1024 * 1024;
-      if ((response.contentLength ?? 0) > maxBytes) {
+      final location = response.headers['location'];
+      await response.stream.drain<void>();
+      if (location == null || redirectCount == 5) {
+        throw const HttpException('文档重定向无效或次数过多');
+      }
+      final redirectedUri = uri.resolve(location);
+      if (!redirectedUri.hasAuthority ||
+          (redirectedUri.scheme.toLowerCase() != 'http' &&
+              redirectedUri.scheme.toLowerCase() != 'https')) {
+        throw const HttpException('文档重定向目标无效');
+      }
+      if (!_sameOrigin(uri, redirectedUri)) {
+        headers = {
+          for (final entry in headers.entries)
+            if (!_isCredentialHeader(entry.key)) entry.key: entry.value,
+        };
+      }
+      uri = redirectedUri;
+      headers.addAll(mediaRequestHeaders(uri));
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw HttpException('服务器返回 ${response.statusCode}');
+    }
+    if ((response.contentLength ?? 0) > maxBytes) {
+      throw const FormatException('文档超过 8 MB，暂不支持直接预览');
+    }
+    final builder = BytesBuilder(copy: false);
+    var byteCount = 0;
+    await for (final chunk in response.stream) {
+      byteCount += chunk.length;
+      if (byteCount > maxBytes) {
         throw const FormatException('文档超过 8 MB，暂不支持直接预览');
       }
-      final builder = BytesBuilder(copy: false);
-      var byteCount = 0;
-      await for (final chunk in response.stream) {
-        byteCount += chunk.length;
-        if (byteCount > maxBytes) {
-          throw const FormatException('文档超过 8 MB，暂不支持直接预览');
-        }
-        builder.add(chunk);
-      }
-      final bytes = builder.takeBytes();
-      final contentBytes =
-          bytes.length >= 3 &&
-              bytes[0] == 0xef &&
-              bytes[1] == 0xbb &&
-              bytes[2] == 0xbf
-          ? bytes.sublist(3)
-          : bytes;
-      return utf8.decode(contentBytes, allowMalformed: true);
-    } finally {
-      if (ownsClient) client.close();
+      builder.add(chunk);
     }
+    final bytes = builder.takeBytes();
+    return _decodeContent(
+      bytes,
+      contentType: response.headers['content-type'],
+      fileName: uri.pathSegments.isEmpty ? null : uri.pathSegments.last,
+    );
+  }
+
+  bool _sameOrigin(Uri first, Uri second) =>
+      first.scheme.toLowerCase() == second.scheme.toLowerCase() &&
+      first.host.toLowerCase() == second.host.toLowerCase() &&
+      first.port == second.port;
+
+  bool _isCredentialHeader(String name) => const {
+    'authorization',
+    'cookie',
+    'cookie2',
+    'set-cookie',
+    'proxy-authorization',
+  }.contains(name.toLowerCase());
+
+  String _decodeContent(
+    List<int> bytes, {
+    String? contentType,
+    String? fileName,
+  }) {
+    final decoded = decodeTextBytes(
+      bytes,
+      contentType: contentType ?? widget.track.mimeType,
+      fileName: fileName,
+    );
+    return isHtmlText(
+          contentType: contentType ?? widget.track.mimeType,
+          fileName: fileName,
+        )
+        ? sanitizeHtmlToText(decoded)
+        : decoded;
   }
 
   @override
@@ -114,7 +208,10 @@ class _TextDocumentViewerScreenState extends State<TextDocumentViewerScreen> {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text('文档加载失败：${snapshot.error}', textAlign: TextAlign.center),
+                  Text(
+                    _loadErrorText(snapshot.error!),
+                    textAlign: TextAlign.center,
+                  ),
                   const SizedBox(height: 12),
                   FilledButton.tonalIcon(
                     onPressed: _reload,
@@ -135,7 +232,9 @@ class _TextDocumentViewerScreenState extends State<TextDocumentViewerScreen> {
               16,
               12,
               16,
-              32 + miniPlayerInset(widget.playback),
+              32 +
+                  miniPlayerInset(widget.playback) +
+                  MediaQuery.paddingOf(context).bottom,
             ),
             child: SizedBox(
               width: double.infinity,
@@ -178,6 +277,13 @@ class _TextDocumentViewerScreenState extends State<TextDocumentViewerScreen> {
     setState(() {
       _content = _load();
     });
+  }
+
+  String _loadErrorText(Object error) {
+    if (error is TimeoutException) return '文档加载超时，请检查网络后重试';
+    if (error is FormatException) return '文档无法解码或超过 8 MB';
+    if (error is HttpException) return error.message;
+    return '文档加载失败，请稍后重试';
   }
 
   Future<void> _copyAll() async {

@@ -41,7 +41,9 @@ class WorkRepository {
         );
         await txn.update(
           'account_playlists',
-          values..remove('source_key')..remove('playlist_id'),
+          values
+            ..remove('source_key')
+            ..remove('playlist_id'),
           where: 'source_key = ? AND playlist_id = ?',
           whereArgs: [sourceKey, id],
         );
@@ -62,15 +64,13 @@ class WorkRepository {
     });
   }
 
-  Future<List<Map<String, Object?>>> listAccountPlaylists(
-    String sourceKey,
-  ) => _database.query(
-    'account_playlists',
-    where: 'source_key = ?',
-    whereArgs: [sourceKey],
-    orderBy:
-        "CASE name WHEN '__SYS_PLAYLIST_LIKED' THEN 0 WHEN '__SYS_PLAYLIST_MARKED' THEN 1 ELSE 2 END, name COLLATE NOCASE",
-  );
+  Future<List<Map<String, Object?>>> listAccountPlaylists(String sourceKey) =>
+      _database.query(
+        'account_playlists',
+        where: 'source_key = ?',
+        whereArgs: [sourceKey],
+        orderBy: "CASE name WHEN '__SYS_PLAYLIST_LIKED' THEN 0 WHEN '__SYS_PLAYLIST_MARKED' THEN 1 ELSE 2 END, name COLLATE NOCASE",
+      );
 
   Future<void> cacheAccountPlaylist({
     required String sourceKey,
@@ -79,17 +79,13 @@ class WorkRepository {
     String? metadataJson,
   }) async {
     final now = DateTime.now().toUtc().toIso8601String();
-    await _database.insert(
-      'account_playlists',
-      {
-        'source_key': sourceKey,
-        'playlist_id': playlistId,
-        'name': name,
-        'metadata_json': metadataJson,
-        'cached_at': now,
-      },
-      conflictAlgorithm: ConflictAlgorithm.ignore,
-    );
+    await _database.insert('account_playlists', {
+      'source_key': sourceKey,
+      'playlist_id': playlistId,
+      'name': name,
+      'metadata_json': metadataJson,
+      'cached_at': now,
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
     await _database.update(
       'account_playlists',
       {'name': name, 'metadata_json': metadataJson, 'cached_at': now},
@@ -112,17 +108,13 @@ class WorkRepository {
         whereArgs: [sourceKey, playlistId],
       );
       for (var index = 0; index < rjs.length; index++) {
-        await txn.insert(
-          'account_playlist_works',
-          {
-            'source_key': sourceKey,
-            'playlist_id': playlistId,
-            'rj': rjs[index],
-            'added_at': now,
-            'sort_order': index,
-          },
-          conflictAlgorithm: ConflictAlgorithm.ignore,
-        );
+        await txn.insert('account_playlist_works', {
+          'source_key': sourceKey,
+          'playlist_id': playlistId,
+          'rj': rjs[index],
+          'added_at': now,
+          'sort_order': index,
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
       }
       await txn.update(
         'account_playlists',
@@ -169,7 +161,9 @@ class WorkRepository {
       whereArgs: [rj],
     );
     if (works.isEmpty) {
-      throw StateError('Cannot cache a cloud playlist work outside the catalog');
+      throw StateError(
+        'Cannot cache a cloud playlist work outside the catalog',
+      );
     }
     final playlistRows = await _database.rawQuery(
       '''
@@ -179,17 +173,13 @@ class WorkRepository {
       ''',
       [sourceKey, playlistId],
     );
-    await _database.insert(
-      'account_playlist_works',
-      {
-        'source_key': sourceKey,
-        'playlist_id': playlistId,
-        'rj': rj,
-        'added_at': DateTime.now().toUtc().toIso8601String(),
-        'sort_order': playlistRows.single['next_order']! as int,
-      },
-      conflictAlgorithm: ConflictAlgorithm.ignore,
-    );
+    await _database.insert('account_playlist_works', {
+      'source_key': sourceKey,
+      'playlist_id': playlistId,
+      'rj': rj,
+      'added_at': DateTime.now().toUtc().toIso8601String(),
+      'sort_order': playlistRows.single['next_order']! as int,
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
   }
 
   Future<List<Work>> listAccountPlaylistWorks(
@@ -234,6 +224,16 @@ class WorkRepository {
       orderBy: 'rj',
     );
     return rows.map((row) => row['rj']! as String).toSet();
+  }
+
+  Future<List<Work>> listSourceFavorites(String sourceKey) async {
+    final rjs = await listSourceFavoriteRjs(sourceKey);
+    final works = <Work>[];
+    for (final rj in rjs) {
+      final work = await getWork(rj);
+      if (work != null) works.add(work);
+    }
+    return works;
   }
 
   Future<List<Work>> listSavedFromOtherSources() async {
@@ -375,15 +375,12 @@ class WorkRepository {
       ''');
       args.add(sourceKey);
     }
-    final rows = await _database.rawQuery(
-      '''
+    final rows = await _database.rawQuery('''
       SELECT s.rj
       FROM saved_state s
       ${collectionId == null ? '' : 'INNER JOIN saved_collection_works m ON m.rj = s.rj'}
       WHERE ${conditions.join(' AND ')}
-      ''',
-      args,
-    );
+      ''', args);
     final works = await Future.wait(
       rows.map((row) => getWork(row['rj']! as String).then((work) => work!)),
     );
@@ -401,6 +398,21 @@ class WorkRepository {
       return ordered == 0 ? a.rj.compareTo(b.rj) : ordered;
     });
     return works;
+  }
+
+  Future<List<Work>> listPersonalReviews() async {
+    final rows = await _database.query(
+      'saved_state',
+      columns: ['rj'],
+      where: 'personal_rating IS NOT NULL OR TRIM(COALESCE(personal_review, \'\')) <> \'\'',
+      orderBy: 'updated_at DESC, rj',
+    );
+    final reviewed = <Work>[];
+    for (final row in rows) {
+      final work = await getWork(row['rj']! as String);
+      if (work != null) reviewed.add(work);
+    }
+    return reviewed;
   }
 
   Future<Map<String, int>> countFavoritesBySource() async {
@@ -505,15 +517,11 @@ class WorkRepository {
       if (savedRows.isEmpty) {
         throw StateError('只能把已收藏作品加入分类');
       }
-      await _database.insert(
-        'saved_collection_works',
-        {
-          'collection_id': collectionId,
-          'rj': rj,
-          'added_at': DateTime.now().toUtc().toIso8601String(),
-        },
-        conflictAlgorithm: ConflictAlgorithm.ignore,
-      );
+      await _database.insert('saved_collection_works', {
+        'collection_id': collectionId,
+        'rj': rj,
+        'added_at': DateTime.now().toUtc().toIso8601String(),
+      }, conflictAlgorithm: ConflictAlgorithm.ignore);
     } else {
       await _database.delete(
         'saved_collection_works',
@@ -529,15 +537,12 @@ class WorkRepository {
     final rjs = rjNumbers.map(normalizeRj).toList();
     if (rjs.isEmpty) return const {};
     final placeholders = List.filled(rjs.length, '?').join(',');
-    final rows = await _database.rawQuery(
-      '''
+    final rows = await _database.rawQuery('''
       SELECT m.rj, m.collection_id
       FROM saved_collection_works m
       INNER JOIN saved_state s ON s.rj = m.rj AND s.is_favorite = 1
       WHERE m.rj IN ($placeholders)
-      ''',
-      rjs,
-    );
+      ''', rjs);
     final result = <String, Set<int>>{};
     for (final row in rows) {
       result
@@ -618,6 +623,12 @@ class WorkRepository {
           .map((row) => row['source_key']! as String)
           .toSet(),
       notes: savedRows.isEmpty ? null : savedRows.single['notes'] as String?,
+      personalRating: savedRows.isEmpty
+          ? null
+          : (savedRows.single['personal_rating'] as num?)?.toDouble(),
+      personalReview: savedRows.isEmpty
+          ? null
+          : savedRows.single['personal_review'] as String?,
       favoritedAt: savedRows.isEmpty
           ? null
           : _dateTimeFromRow(savedRows.single['favorited_at']),
@@ -625,7 +636,9 @@ class WorkRepository {
           ? null
           : _dateTimeFromRow(savedRows.single['updated_at']),
       listeningState: ListeningState.fromKey(
-        savedRows.isEmpty ? null : savedRows.single['listening_state'] as String?,
+        savedRows.isEmpty
+            ? null
+            : savedRows.single['listening_state'] as String?,
       ),
     );
   }
@@ -759,11 +772,11 @@ class WorkRepository {
       }
       if (isFavorite) {
         final now = DateTime.now().toUtc().toIso8601String();
-        await txn.insert(
-          'source_favorites',
-          {'source_key': sourceKey, 'rj': rj, 'created_at': now},
-          conflictAlgorithm: ConflictAlgorithm.ignore,
-        );
+        await txn.insert('source_favorites', {
+          'source_key': sourceKey,
+          'rj': rj,
+          'created_at': now,
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
       } else {
         await txn.delete(
           'source_favorites',
@@ -771,11 +784,9 @@ class WorkRepository {
           whereArgs: [sourceKey, rj],
         );
       }
-      await _refreshFavoriteAggregate(
-        txn,
-        [rj],
-        DateTime.now().toUtc().toIso8601String(),
-      );
+      await _refreshFavoriteAggregate(txn, [
+        rj,
+      ], DateTime.now().toUtc().toIso8601String());
     });
   }
 
@@ -837,11 +848,11 @@ class WorkRepository {
         );
         if (catalogRows.isEmpty) continue;
         affected.add(rj);
-        await txn.insert(
-          'source_favorites',
-          {'source_key': sourceKey, 'rj': rj, 'created_at': now},
-          conflictAlgorithm: ConflictAlgorithm.ignore,
-        );
+        await txn.insert('source_favorites', {
+          'source_key': sourceKey,
+          'rj': rj,
+          'created_at': now,
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
       }
       await _refreshFavoriteAggregate(txn, affected, now);
     });
@@ -893,10 +904,7 @@ class WorkRepository {
     }
   }
 
-  Future<void> setListeningState(
-    String rjInput,
-    ListeningState state,
-  ) async {
+  Future<void> setListeningState(String rjInput, ListeningState state) async {
     final rj = normalizeRj(rjInput);
     final updated = await _database.update(
       'saved_state',
@@ -910,6 +918,42 @@ class WorkRepository {
     if (updated == 0) {
       throw StateError('Cannot change the listening state of a non-favorite');
     }
+  }
+
+  Future<void> setPersonalReview(
+    String rjInput, {
+    double? rating,
+    String? reviewText,
+  }) async {
+    if (rating != null && (rating < 0 || rating > 5)) {
+      throw RangeError.range(rating, 0, 5, 'rating');
+    }
+    final rj = normalizeRj(rjInput);
+    final now = DateTime.now().toUtc().toIso8601String();
+    await _database.transaction((txn) async {
+      final works = await txn.query(
+        'works',
+        columns: ['rj'],
+        where: 'rj = ?',
+        whereArgs: [rj],
+      );
+      if (works.isEmpty) {
+        throw StateError('Cannot review a work that is not in the catalog');
+      }
+      await txn.rawInsert(
+        '''
+        INSERT INTO saved_state (
+          rj, is_favorite, personal_rating, personal_review,
+          favorited_at, updated_at, listening_state
+        ) VALUES (?, 0, ?, ?, NULL, ?, ?)
+        ON CONFLICT(rj) DO UPDATE SET
+          personal_rating = excluded.personal_rating,
+          personal_review = excluded.personal_review,
+          updated_at = excluded.updated_at
+        ''',
+        [rj, rating, reviewText?.trim(), now, ListeningState.marked.key],
+      );
+    });
   }
 
   Future<void> savePlaybackState(PlaybackState state) async {

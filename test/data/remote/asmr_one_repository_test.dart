@@ -65,6 +65,118 @@ void main() {
       expect(session.user['name'], 'listener');
     });
 
+    test('lists account reviews with Kikoeru sorting and progress filters', () async {
+      late http.Request sent;
+      final repository = AsmrOneRepository(
+        baseUri: Uri.parse('https://api.test'),
+        client: MockClient((request) async {
+          sent = request;
+          return http.Response(
+            jsonEncode({
+              'works': [
+                {
+                  'id': 17,
+                  'original_workno': 'RJ001234',
+                  'title': 'Reviewed work',
+                  'userRating': 4,
+                  'review_text': 'A lovely recording.',
+                  'progress': 'listening',
+                },
+              ],
+              'pagination': {
+                'currentPage': 2,
+                'pageSize': 12,
+                'totalCount': 25,
+              },
+            }),
+            200,
+          );
+        }),
+      );
+
+      final page = await repository.listReviews(
+        'session-token',
+        order: 'userRating',
+        sort: 'desc',
+        page: 2,
+        filter: 'listening',
+      );
+
+      expect(sent.method, 'GET');
+      expect(sent.url.path, '/api/review');
+      expect(sent.url.queryParameters, {
+        'order': 'userRating',
+        'sort': 'desc',
+        'page': '2',
+        'filter': 'listening',
+      });
+      expect(sent.headers['authorization'], 'Bearer session-token');
+      expect(page.page, 2);
+      expect(page.pageSize, 12);
+      expect(page.totalCount, 25);
+      expect(page.items.single.sourceId, '17');
+      expect(page.items.single.metadataJson, contains('"review_text"'));
+    });
+
+    test('saves and deletes an account review with the web API contract', () async {
+      final requests = <http.Request>[];
+      final repository = AsmrOneRepository(
+        baseUri: Uri.parse('https://api.test'),
+        client: MockClient((request) async {
+          requests.add(request);
+          return http.Response('{}', 200);
+        }),
+      );
+
+      await repository.saveReview(
+        'session-token',
+        workId: 17,
+        rating: 4,
+        reviewText: 'A lovely recording.',
+        progress: 'listening',
+      );
+      await repository.deleteReview('session-token', workId: 17);
+
+      expect(requests[0].method, 'PUT');
+      expect(requests[0].url.path, '/api/review');
+      expect(requests[0].headers['authorization'], 'Bearer session-token');
+      expect(jsonDecode(requests[0].body), {
+        'work_id': 17,
+        'rating': 4,
+        'review_text': 'A lovely recording.',
+        'progress': 'listening',
+      });
+      expect(requests[1].method, 'DELETE');
+      expect(requests[1].url.path, '/api/review');
+      expect(requests[1].url.queryParameters, {'work_id': '17'});
+    });
+
+    test('exports an account review group into a playlist', () async {
+      late http.Request sent;
+      final repository = AsmrOneRepository(
+        baseUri: Uri.parse('https://api.test'),
+        client: MockClient((request) async {
+          sent = request;
+          return http.Response(jsonEncode({'rowCount': 7}), 200);
+        }),
+      );
+
+      final count = await repository.exportReviewsToPlaylist(
+        'session-token',
+        type: 'reviewed',
+        playlistId: 'playlist-1',
+      );
+
+      expect(sent.method, 'POST');
+      expect(sent.url.path, '/api/review/export-review-works-to-playlist');
+      expect(sent.headers['authorization'], 'Bearer session-token');
+      expect(jsonDecode(sent.body), {
+        'type': 'reviewed',
+        'playlistID': 'playlist-1',
+      });
+      expect(count, 7);
+    });
+
     test('validates a stored session with the bearer header', () async {
       late http.Request sent;
       final repository = AsmrOneRepository(
@@ -316,7 +428,6 @@ void main() {
         final page = await repository.listPopularWorks(
           'session-token',
           page: 2,
-          localSubtitledWorks: const ['RJ009999'],
         );
 
         expect(sent.method, 'POST');
@@ -324,7 +435,6 @@ void main() {
         expect(sent.headers['authorization'], 'Bearer session-token');
         expect(jsonDecode(sent.body), {
           'keyword': '',
-          'localSubtitledWorks': ['RJ009999'],
           'page': 2,
           'subtitle': 0,
         });
@@ -384,7 +494,6 @@ void main() {
         expect(sent.headers['authorization'], 'Bearer session-token');
         expect(jsonDecode(sent.body), {
           'keyword': 'rain',
-          'localSubtitledWorks': <String>[],
           'page': 3,
           'subtitle': 1,
         });
@@ -427,7 +536,6 @@ void main() {
           keyword: '雨の夜',
           page: 0,
           subtitle: true,
-          localSubtitledWorks: const ['RJ009999'],
         );
 
         expect(sent.method, 'POST');
@@ -435,7 +543,6 @@ void main() {
         expect(sent.headers['authorization'], 'Bearer session-token');
         expect(jsonDecode(sent.body), {
           'keyword': '雨の夜',
-          'localSubtitledWorks': ['RJ009999'],
           'page': 1,
           'subtitle': 1,
           'recommenderUuid': '00000000-0000-4000-8000-000000000001',
@@ -478,7 +585,6 @@ void main() {
           'session-token',
           '23',
           page: 3,
-          localSubtitledWorks: const ['RJ009999'],
         );
 
         expect(sent.method, 'POST');
@@ -486,7 +592,6 @@ void main() {
         expect(sent.headers['authorization'], 'Bearer session-token');
         expect(jsonDecode(sent.body), {
           'keyword': '',
-          'localSubtitledWorks': ['RJ009999'],
           'page': 3,
           'subtitle': 0,
           'itemId': '23',

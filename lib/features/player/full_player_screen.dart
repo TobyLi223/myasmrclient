@@ -1,10 +1,14 @@
-import 'dart:convert';
+import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:http/http.dart' as http;
 
+import '../../data/remote/api_http_client.dart';
 import '../../domain/media_kind.dart';
+import '../../domain/subtitle_content.dart';
 import '../../domain/source_display_name.dart';
+import '../../domain/text_content.dart';
+import '../../widgets/cached_cover_image.dart';
 import '../settings/app_settings_scope.dart';
 import 'playback_controller.dart';
 import 'player_layout.dart';
@@ -27,8 +31,6 @@ class FullPlayerScreen extends StatelessWidget {
     final rewindSeconds = settings?.rewindSkipSeconds ?? 5;
     final forwardSeconds = settings?.forwardSkipSeconds ?? 30;
     final showSubtitles = settings?.showSubtitles ?? true;
-    final compact = settings?.playerStyle == 'compact';
-    final artworkSize = compact ? 160.0 : 240.0;
     return AnimatedBuilder(
       animation: controller,
       builder: (context, _) {
@@ -48,10 +50,10 @@ class FullPlayerScreen extends StatelessWidget {
               ? const Center(child: Text('播放列表为空'))
               : ListView(
                   padding: EdgeInsets.fromLTRB(
-                    compact ? 16 : 24,
-                    compact ? 8 : 20,
-                    compact ? 16 : 24,
-                    (compact ? 20 : 32) + miniPlayerBottomInset,
+                    24,
+                    20,
+                    24,
+                    32 + miniPlayerBottomInset,
                   ),
                   children: [
                     if (controller.isLoading)
@@ -62,21 +64,19 @@ class FullPlayerScreen extends StatelessWidget {
                       _errorFeedback(context, error),
                       const SizedBox(height: 8),
                     ],
-                    SizedBox(height: compact ? 8 : 20),
+                    const SizedBox(height: 20),
                     AnimatedSwitcher(
                       duration: const Duration(milliseconds: 260),
                       child: Center(
                         key: ValueKey(track.trackKey),
-                        child: _artwork(track.artworkUrl, artworkSize),
+                        child: _artwork(track.artworkUrl, track.sourceKey, 240),
                       ),
                     ),
-                    SizedBox(height: compact ? 8 : 20),
+                    const SizedBox(height: 20),
                     Text(
                       track.title,
                       textAlign: TextAlign.center,
-                      style: compact
-                          ? Theme.of(context).textTheme.titleLarge
-                          : Theme.of(context).textTheme.headlineSmall,
+                      style: Theme.of(context).textTheme.headlineSmall,
                     ),
                     const SizedBox(height: 4),
                     Text(
@@ -96,7 +96,7 @@ class FullPlayerScreen extends StatelessWidget {
                         ),
                       ),
                     ],
-                    SizedBox(height: compact ? 8 : 18),
+                    const SizedBox(height: 18),
                     _progress(context),
                     Row(
                       children: [
@@ -118,10 +118,7 @@ class FullPlayerScreen extends StatelessWidget {
                           onPressed: controller.canPrevious
                               ? controller.previous
                               : null,
-                          icon: Icon(
-                            Icons.skip_previous_rounded,
-                            size: compact ? 32 : 40,
-                          ),
+                          icon: Icon(Icons.skip_previous_rounded, size: 40),
                         ),
                         IconButton(
                           tooltip: controller.isPlaying ? '暂停' : '播放',
@@ -132,7 +129,7 @@ class FullPlayerScreen extends StatelessWidget {
                             controller.isPlaying
                                 ? Icons.pause_circle
                                 : Icons.play_circle,
-                            size: compact ? 52 : 64,
+                            size: 64,
                           ),
                         ),
                         IconButton(
@@ -140,10 +137,7 @@ class FullPlayerScreen extends StatelessWidget {
                           onPressed: controller.canNext
                               ? controller.next
                               : null,
-                          icon: Icon(
-                            Icons.skip_next_rounded,
-                            size: compact ? 32 : 40,
-                          ),
+                          icon: Icon(Icons.skip_next_rounded, size: 40),
                         ),
                       ],
                     ),
@@ -246,6 +240,7 @@ class FullPlayerScreen extends StatelessWidget {
     ];
     await showModalBottomSheet<void>(
       context: context,
+      useRootNavigator: true,
       builder: (context) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -274,7 +269,7 @@ class FullPlayerScreen extends StatelessWidget {
     );
   }
 
-  Widget _artwork(String? url, double width) {
+  Widget _artwork(String? url, String sourceKey, double width) {
     Widget fallback({bool withKey = false}) => Container(
       key: withKey ? const ValueKey('player-artwork') : null,
       width: width,
@@ -286,21 +281,18 @@ class FullPlayerScreen extends StatelessWidget {
     if (url == null || url.trim().isEmpty) return fallback(withKey: true);
     return ClipRRect(
       borderRadius: BorderRadius.circular(12),
-      child: Image.network(
-        url,
-        key: const ValueKey('player-artwork'),
-        width: width,
-        height: width,
-        fit: BoxFit.cover,
-        headers: _artworkHeaders(url),
-        errorBuilder: (_, _, _) => fallback(),
+      child: SizedBox.square(
+        dimension: width,
+        child: CachedCoverImage(
+          key: const ValueKey('player-artwork'),
+          url: url,
+          sourceKey: sourceKey,
+          fit: BoxFit.cover,
+          decodeWidth: width.round(),
+          fallbackAspectRatio: 1,
+        ),
       ),
     );
-  }
-
-  Map<String, String> _artworkHeaders(String url) {
-    final uri = Uri.tryParse(url);
-    return uri == null ? const {} : mediaRequestHeaders(uri);
   }
 
   Widget _errorFeedback(BuildContext context, String error) => Card(
@@ -343,9 +335,14 @@ class FullPlayerScreen extends StatelessWidget {
     return SliderTheme(
       data: SliderTheme.of(context).copyWith(
         trackHeight: 5,
-        activeTrackColor: colors.primary,
-        secondaryActiveTrackColor: colors.secondary,
-        inactiveTrackColor: colors.surfaceContainerHighest,
+        activeTrackColor: colors.primary.withValues(alpha: 0.86),
+        secondaryActiveTrackColor: colors.secondary.withValues(alpha: 0.58),
+        inactiveTrackColor: colors.surfaceContainerHighest.withValues(
+          alpha: 0.42,
+        ),
+        overlayColor: colors.primary.withValues(alpha: 0.16),
+        thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+        overlayShape: const RoundSliderOverlayShape(overlayRadius: 16),
       ),
       child: Slider(
         value: position,
@@ -466,12 +463,51 @@ class _SubtitleAttachmentState extends State<_SubtitleAttachment> {
   }
 
   Future<String> _load() async {
-    final uri = Uri.parse(widget.url);
-    final response = await http.get(uri, headers: mediaRequestHeaders(uri));
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw Exception('字幕读取失败（HTTP ${response.statusCode}）');
+    final uri = Uri.tryParse(widget.url);
+    if (uri == null || !uri.hasScheme) {
+      throw const FormatException('字幕地址无效');
     }
-    return utf8.decode(response.bodyBytes, allowMalformed: true).trim();
+    late final List<int> bytes;
+    String? contentType;
+    if (uri.scheme.toLowerCase() == 'file') {
+      bytes = await File.fromUri(uri).readAsBytes();
+    } else {
+      if (!uri.hasAuthority ||
+          (uri.scheme.toLowerCase() != 'http' &&
+              uri.scheme.toLowerCase() != 'https')) {
+        throw const FormatException('字幕地址无效');
+      }
+      final client = ApiTimeoutClient(http.Client());
+      try {
+        final response = await client.get(
+          uri,
+          headers: mediaRequestHeaders(uri),
+        );
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          throw HttpException('字幕请求失败（HTTP ${response.statusCode}）');
+        }
+        bytes = response.bodyBytes;
+        contentType = response.headers['content-type'];
+      } finally {
+        client.close();
+      }
+    }
+    if (bytes.length > 8 * 1024 * 1024) {
+      throw const FormatException('字幕文件超过 8 MB');
+    }
+    final text = decodeTextBytes(
+      bytes,
+      contentType: contentType,
+      fileName: uri.pathSegments.isEmpty ? null : uri.pathSegments.last,
+    );
+    final document = isHtmlText(contentType: contentType, fileName: uri.path)
+        ? sanitizeHtmlToText(text)
+        : text;
+    return readableSubtitleText(
+      document,
+      contentType: contentType,
+      fileName: uri.pathSegments.isEmpty ? null : uri.pathSegments.last,
+    );
   }
 
   @override

@@ -161,6 +161,10 @@ void main() {
         ),
       ),
     );
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
     await tester.pumpAndSettle();
   }
 

@@ -1,5 +1,5 @@
 enum ListeningState {
-  marked('marked', '标记'),
+  marked('marked', '想听'),
   listening('listening', '正在收听'),
   listened('listened', '已听完'),
   replay('replay', '重听'),

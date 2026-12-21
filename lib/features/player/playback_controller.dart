@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../../app/developer_log.dart';
 import '../../app/screen_awake_coordinator.dart';
 import '../../data/local/work_repository.dart';
 import '../../domain/playback_state.dart';
@@ -38,6 +39,7 @@ class PlaybackController extends ChangeNotifier {
     required AudioPlaybackService audio,
     this.headersForTrack,
     this.autoNext,
+    this.developerLogs,
   }) : _works = works,
        _audio = audio {
     _subscriptions.add(
@@ -68,13 +70,14 @@ class PlaybackController extends ChangeNotifier {
     _subscriptions.add(
       _audio.playingStream.listen((value) {
         isPlaying = value;
+        if (value) isLoading = false;
         unawaited(ScreenAwakeCoordinator.instance.setPlaybackActive(value));
         notifyListeners();
       }),
     );
     _subscriptions.add(
       _audio.loadingStream.listen((value) {
-        isLoading = value;
+        isLoading = value && !isPlaying;
         notifyListeners();
       }),
     );
@@ -85,6 +88,7 @@ class PlaybackController extends ChangeNotifier {
   final AudioPlaybackService _audio;
   final Future<Map<String, String>> Function(AudioTrack track)? headersForTrack;
   final bool Function()? autoNext;
+  final DeveloperLogService? developerLogs;
   final List<StreamSubscription<dynamic>> _subscriptions = [];
   List<AudioTrack> queue = const [];
   int currentIndex = 0;
@@ -134,9 +138,10 @@ class PlaybackController extends ChangeNotifier {
   Future<QueueLoadResult> loadQueue(
     List<AudioTrack> tracks, {
     int initialIndex = 0,
-    bool restoreSavedState = true,
+    bool restoreSavedPosition = true,
   }) async {
     if (tracks.isEmpty) {
+      _log('播放队列加载为空');
       queue = const [];
       currentIndex = 0;
       duration = null;
@@ -152,6 +157,14 @@ class PlaybackController extends ChangeNotifier {
     }
     queue = List.unmodifiable(tracks);
     currentIndex = initialIndex;
+    _log(
+      '播放队列加载开始 count=${queue.length} index=$initialIndex '
+      'source=${queue[initialIndex].sourceKey} '
+      'sourceId=${queue[initialIndex].sourceId} '
+      'track=${queue[initialIndex].trackKey} '
+      'restoreSavedPosition=$restoreSavedPosition '
+      'autoNext=$_automaticNextEnabled',
+    );
     duration = null;
     position = Duration.zero;
     bufferedPosition = Duration.zero;
@@ -159,7 +172,7 @@ class PlaybackController extends ChangeNotifier {
     errorMessage = null;
     notifyListeners();
     try {
-      if (restoreSavedState) {
+      if (restoreSavedPosition) {
         final first = queue[currentIndex];
         final saved = await _works.getPlaybackState(first.rj);
         if (saved != null &&
@@ -180,6 +193,14 @@ class PlaybackController extends ChangeNotifier {
       await _audio.setAutomaticNextEnabled(_automaticNextEnabled);
       await _loadQueue();
       if (position > Duration.zero) await _audio.seek(position);
+      _log(
+        '播放队列加载${errorMessage == null ? '完成' : '失败'} '
+        'index=$currentIndex track=${currentTrack?.trackKey ?? 'none'} '
+        'error=${errorMessage ?? 'none'}',
+        level: errorMessage == null
+            ? DeveloperLogLevel.info
+            : DeveloperLogLevel.warning,
+      );
       return errorMessage == null
           ? QueueLoadResult.loaded
           : QueueLoadResult.failed;
@@ -193,13 +214,20 @@ class PlaybackController extends ChangeNotifier {
   }
 
   Future<void> _loadQueue() async {
+    final queueSetup = Stopwatch()..start();
     final items = <AudioQueueItem>[];
     for (final track in queue) {
+      final headersTimer = Stopwatch()..start();
       final uri = Uri.parse(track.uri);
       final headers = <String, String>{...streamHeadersFor(uri)};
       if (headersForTrack != null) {
         headers.addAll(await headersForTrack!(track));
       }
+      _log(
+        '播放请求准备 source=${track.sourceKey} sourceId=${track.sourceId} '
+        'track=${track.trackKey} auth=${headers.containsKey('authorization')} '
+        'headerElapsedMs=${headersTimer.elapsedMilliseconds}',
+      );
       items.add(
         AudioQueueItem(
           uri: uri,
@@ -212,6 +240,10 @@ class PlaybackController extends ChangeNotifier {
       );
     }
     await _audio.loadQueue(items, initialIndex: currentIndex);
+    _log(
+      '原生播放队列已设置 count=${items.length} index=$currentIndex '
+      'elapsedMs=${queueSetup.elapsedMilliseconds}',
+    );
   }
 
   Future<void> _onCurrentIndex(int? index) async {
@@ -222,6 +254,10 @@ class PlaybackController extends ChangeNotifier {
         index == currentIndex) {
       return;
     }
+    _log(
+      '原生播放索引更新 from=$currentIndex to=$index '
+      'track=${queue[index].trackKey}',
+    );
     currentIndex = index;
     position = Duration.zero;
     bufferedPosition = Duration.zero;
@@ -266,13 +302,16 @@ class PlaybackController extends ChangeNotifier {
   Future<void> playQueue(
     List<AudioTrack> tracks, {
     int initialIndex = 0,
+    bool restoreSavedPosition = false,
   }) async {
+    _log('点播请求 count=${tracks.length} initialIndex=$initialIndex');
     final result = await loadQueue(
       tracks,
       initialIndex: initialIndex,
-      restoreSavedState: false,
+      restoreSavedPosition: restoreSavedPosition,
     );
     if (result != QueueLoadResult.loaded || errorMessage != null) return;
+    _log('点播开始 index=$currentIndex track=${currentTrack?.trackKey ?? 'none'}');
     await _runAudioAction(_audio.play, clearError: false);
   }
 
@@ -372,7 +411,17 @@ class PlaybackController extends ChangeNotifier {
   void _setError(String value) {
     errorMessage = value;
     isLoading = false;
+    _log('播放错误 $value', level: DeveloperLogLevel.error);
     notifyListeners();
+  }
+
+  void _log(
+    String message, {
+    DeveloperLogLevel level = DeveloperLogLevel.info,
+  }) {
+    final logs = developerLogs;
+    if (logs == null) return;
+    unawaited(logs.record(message, level: level).catchError((_) {}));
   }
 
   Future<void> _onPosition(Duration value) async {

@@ -10,6 +10,8 @@ class Work {
     this.isCloudFavorite = false,
     this.localFavoriteSources = const {},
     this.notes,
+    this.personalRating,
+    this.personalReview,
     this.favoritedAt,
     this.savedUpdatedAt,
     this.listeningState = ListeningState.marked,
@@ -22,12 +24,16 @@ class Work {
   final bool isCloudFavorite;
   final Set<String> localFavoriteSources;
   final String? notes;
+  final double? personalRating;
+  final String? personalReview;
   final DateTime? favoritedAt;
   final DateTime? savedUpdatedAt;
   final ListeningState listeningState;
 
   bool isFavoriteForSource(String? sourceKey) {
-    if (sourceKey == 'asmr-one') return isCloudFavorite;
+    if (sourceKey == 'asmr-one') {
+      return isCloudFavorite || localFavoriteSources.contains('local');
+    }
     if (sourceKey != null && localFavoriteSources.contains(sourceKey)) {
       return true;
     }

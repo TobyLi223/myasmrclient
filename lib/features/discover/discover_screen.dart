@@ -7,8 +7,9 @@ import '../../domain/catalog_filters.dart';
 import '../../domain/content_language_filter.dart';
 import '../../domain/global_keyword_filter.dart';
 import '../../domain/source_work.dart';
+import '../../domain/work.dart';
 import '../../domain/work_card_metadata.dart';
-import '../../data/local/local_subtitle_library.dart';
+import '../../app/route_names.dart';
 import '../account/asmr_one_account_controller.dart';
 import '../library/library_controller.dart';
 import '../player/playback_controller.dart';
@@ -23,6 +24,13 @@ import 'work_card.dart';
 const double _homeHeaderExtent = 82;
 const double _homeSearchExtent = 44;
 
+bool _sameCatalogFilters(CatalogFilters first, CatalogFilters second) =>
+    first.sort == second.sort &&
+    first.direction == second.direction &&
+    first.hasSubtitle == second.hasSubtitle &&
+    first.translationOnly == second.translationOnly &&
+    first.randomSeed == second.randomSeed;
+
 class DiscoverScreen extends StatefulWidget {
   const DiscoverScreen({
     super.key,
@@ -32,7 +40,6 @@ class DiscoverScreen extends StatefulWidget {
     this.playback,
     this.mediaHeaders,
     this.settings,
-    this.subtitleLibrary,
     this.isFeedPage = true,
   });
 
@@ -42,7 +49,6 @@ class DiscoverScreen extends StatefulWidget {
   final PlaybackController? playback;
   final MediaHeadersLoader? mediaHeaders;
   final AppSettingsController? settings;
-  final LocalSubtitleLibrary? subtitleLibrary;
 
   /// Kept for callers from older widget tests; home is now the only discovery
   /// surface, so both feed and search use this same screen.
@@ -54,9 +60,9 @@ class DiscoverScreen extends StatefulWidget {
 
 class _DiscoverScreenState extends State<DiscoverScreen> {
   final _query = TextEditingController();
+  final _searchFocusNode = FocusNode();
   late final PageController _pageController;
-  List<LocalSubtitleEntry> _subtitleMatches = const [];
-  bool _subtitleSearchActive = false;
+  String? _observedSourceKey;
   bool _editingQuery = false;
   bool _homeTabsVisible = true;
 
@@ -66,6 +72,8 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     _pageController = PageController(
       initialPage: widget.controller?.selectedHomePage.index ?? 0,
     );
+    _observedSourceKey = widget.controller?.selectedSource;
+    widget.controller?.addListener(_onControllerChanged);
     widget.controller?.loadFeed();
   }
 
@@ -73,38 +81,45 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   void didUpdateWidget(covariant DiscoverScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
+      oldWidget.controller?.removeListener(_onControllerChanged);
+      widget.controller?.addListener(_onControllerChanged);
+      _observedSourceKey = widget.controller?.selectedSource;
+      _editingQuery = false;
+      if (widget.controller != null && _pageController.hasClients) {
+        _pageController.jumpToPage(widget.controller!.selectedHomePage.index);
+      }
       widget.controller?.loadFeed();
     }
   }
 
   @override
   void dispose() {
+    widget.controller?.removeListener(_onControllerChanged);
     _query.dispose();
+    _searchFocusNode.dispose();
     _pageController.dispose();
     super.dispose();
+  }
+
+  void _onControllerChanged() {
+    final controller = widget.controller;
+    if (controller == null || controller.selectedSource == _observedSourceKey) {
+      return;
+    }
+    _observedSourceKey = controller.selectedSource;
+    _editingQuery = false;
+    _query.clear();
+    if (_pageController.hasClients &&
+        _pageController.page != controller.selectedHomePage.index) {
+      _pageController.jumpToPage(controller.selectedHomePage.index);
+    }
   }
 
   void _submitSearch(String query) {
     final normalized = query.trim();
     final controller = widget.controller;
     if (controller == null) return;
-    if (controller.selectedHomePage == DiscoverHomePage.warehouse) {
-      final useSubtitleSearch =
-          widget.settings?.settings.subtitleBodySearchEnabled ?? false;
-      setState(() {
-        _editingQuery = false;
-        _subtitleSearchActive = useSubtitleSearch && normalized.isNotEmpty;
-        _subtitleMatches = _subtitleSearchActive
-            ? widget.subtitleLibrary
-                      ?.searchBody(normalized)
-                      .take(30)
-                      .toList() ??
-                  const []
-            : const [];
-      });
-    } else {
-      _editingQuery = false;
-    }
+    _editingQuery = false;
     controller.search(normalized);
   }
 
@@ -179,6 +194,48 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
             )
             .toList(growable: false);
         final showHomeTabs = controller.selectedSource != 'eara';
+        final homePages = [
+          _buildHomeFeedPage(
+            page: DiscoverHomePage.warehouse,
+            works: visibleWorks,
+            controller: controller,
+            settings: settings,
+            categoryOrder: categoryOrder,
+            visibleCategories: visibleCategories,
+            minimumCardWidth: minimumCardWidth,
+            globalFilterHidesAll:
+                controller.results.isNotEmpty && visibleWorks.isEmpty,
+          ),
+          if (showHomeTabs)
+            _buildRecommendationPage(
+              page: DiscoverHomePage.popular,
+              works: visiblePopularWorks,
+              settings: settings,
+              categoryOrder: categoryOrder,
+              visibleCategories: visibleCategories,
+              enabled: settings?.showWeeklyPopular ?? true,
+              loading: controller.isLoadingPopular,
+              loadingMore: controller.isLoadingPopularMore,
+              hasNextPage: controller.hasNextPopularPage,
+              error: controller.popularError,
+              controller: controller,
+            ),
+          if (showHomeTabs)
+            _buildRecommendationPage(
+              page: DiscoverHomePage.personalized,
+              works: visiblePersonalizedWorks,
+              settings: settings,
+              categoryOrder: categoryOrder,
+              visibleCategories: visibleCategories,
+              enabled: settings?.showPersonalizedRecommendations ?? true,
+              loading: controller.isLoadingPersonalized,
+              loadingMore: controller.isLoadingPersonalizedMore,
+              hasNextPage: controller.hasNextPersonalizedPage,
+              error: controller.personalizedError,
+              controller: controller,
+            ),
+        ];
+        final safeAreaTop = MediaQuery.paddingOf(context).top;
         return Padding(
           padding: const EdgeInsets.only(top: 2, bottom: 2),
           child: Stack(
@@ -188,6 +245,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                 child: PageView(
                   key: const ValueKey('home-pages'),
                   controller: _pageController,
+                  physics: const NeverScrollableScrollPhysics(),
                   onPageChanged: (index) {
                     _editingQuery = false;
                     _setHomeTabsVisible(true);
@@ -195,145 +253,143 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                       controller.selectHomePage(DiscoverHomePage.values[index]),
                     );
                   },
-                  children: [
-                    _buildHomeFeedPage(
-                      page: DiscoverHomePage.warehouse,
-                      works: visibleWorks,
-                      controller: controller,
-                      settings: settings,
-                      categoryOrder: categoryOrder,
-                      visibleCategories: visibleCategories,
-                      minimumCardWidth: minimumCardWidth,
-                      globalFilterHidesAll:
-                          controller.results.isNotEmpty && visibleWorks.isEmpty,
-                      subtitleEntries: _subtitleMatches,
-                      showSubtitleEntries: _subtitleSearchActive,
-                    ),
-                    _buildRecommendationPage(
-                      page: DiscoverHomePage.popular,
-                      works: visiblePopularWorks,
-                      enabled: settings?.showWeeklyPopular ?? true,
-                      loading: controller.isLoadingPopular,
-                      loadingMore: controller.isLoadingPopularMore,
-                      hasNextPage: controller.hasNextPopularPage,
-                      error: controller.popularError,
-                      controller: controller,
-                    ),
-                    _buildRecommendationPage(
-                      page: DiscoverHomePage.personalized,
-                      works: visiblePersonalizedWorks,
-                      enabled:
-                          settings?.showPersonalizedRecommendations ?? true,
-                      loading: controller.isLoadingPersonalized,
-                      loadingMore: controller.isLoadingPersonalizedMore,
-                      hasNextPage: controller.hasNextPersonalizedPage,
-                      error: controller.personalizedError,
-                      controller: controller,
-                    ),
-                  ],
+                  children: homePages,
                 ),
               ),
               Positioned(
-                top: 0,
+                top: safeAreaTop,
                 left: 0,
                 right: 0,
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(8, 0, 8, 4),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
                   child: Row(
                     children: [
                       Expanded(
-                        child: GlassSurface(
-                          borderRadius: 11,
-                          blurSigma: 24,
-                          color: _homeGlassColor(context),
-                          padding: EdgeInsets.zero,
+                        child: GestureDetector(
+                          key: const ValueKey('home-search-touch-target'),
+                          behavior: HitTestBehavior.opaque,
+                          onTap: _searchFocusNode.requestFocus,
                           child: SizedBox(
-                            height: 40,
-                            child: Stack(
-                              alignment: Alignment.center,
-                              children: [
-                                TextField(
-                                  key: const ValueKey('home-search-query'),
-                                  controller: _query,
-                                  textAlign: TextAlign.start,
-                                  textAlignVertical: TextAlignVertical.center,
-                                  textInputAction: TextInputAction.search,
-                                  maxLines: 1,
-                                  cursorHeight: 18,
-                                  onChanged: (_) {
-                                    _editingQuery = true;
-                                    setState(() {});
-                                  },
-                                  onSubmitted: _submitSearch,
-                                  style: Theme.of(context).textTheme.bodyMedium
-                                      ?.copyWith(fontSize: 14, height: 1.0),
-                                  decoration: InputDecoration(
-                                    hintText: '搜索 RJ 号、作品名或标签',
-                                    hintStyle: Theme.of(context)
-                                        .textTheme
-                                        .bodyMedium
-                                        ?.copyWith(fontSize: 14, height: 1.0),
-                                    border: InputBorder.none,
-                                    isDense: true,
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 42,
-                                      vertical: 0,
-                                    ),
-                                  ),
-                                ),
-                                const Positioned(
-                                  left: 8,
-                                  child: IgnorePointer(
-                                    child: Icon(Icons.search, size: 17),
-                                  ),
-                                ),
-                                Positioned(
-                                  right: 2,
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
+                            height: 44,
+                            child: Align(
+                              alignment: Alignment.topCenter,
+                              child: GlassSurface(
+                                key: const ValueKey('home-search-surface'),
+                                borderRadius: 11,
+                                blurSigma: 24,
+                                color: _homeGlassColor(context),
+                                padding: EdgeInsets.zero,
+                                child: SizedBox(
+                                  height: 40,
+                                  child: Stack(
+                                    alignment: Alignment.center,
                                     children: [
-                                      if (_query.text.isNotEmpty)
-                                        IconButton(
-                                          key: const ValueKey(
-                                            'home-search-clear',
-                                          ),
-                                          tooltip: '清除搜索',
-                                          visualDensity: VisualDensity.compact,
-                                          constraints:
-                                              const BoxConstraints.tightFor(
-                                                width: 30,
-                                                height: 30,
-                                              ),
-                                          padding: EdgeInsets.zero,
-                                          onPressed: () {
-                                            _query.clear();
-                                            _submitSearch('');
-                                          },
-                                          icon: const Icon(
-                                            Icons.close,
-                                            size: 17,
-                                          ),
-                                        ),
-                                      IconButton(
+                                      TextField(
                                         key: const ValueKey(
-                                          'discover-open-filters',
+                                          'home-search-query',
                                         ),
-                                        tooltip: '筛选与排序',
-                                        visualDensity: VisualDensity.compact,
-                                        constraints:
-                                            const BoxConstraints.tightFor(
-                                              width: 30,
-                                              height: 30,
+                                        controller: _query,
+                                        focusNode: _searchFocusNode,
+                                        textAlign: TextAlign.start,
+                                        textAlignVertical:
+                                            TextAlignVertical.center,
+                                        textInputAction: TextInputAction.search,
+                                        maxLines: 1,
+                                        cursorHeight: 18,
+                                        onChanged: (_) {
+                                          _editingQuery = true;
+                                          setState(() {});
+                                        },
+                                        onSubmitted: _submitSearch,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodyMedium
+                                            ?.copyWith(
+                                              fontSize: 14,
+                                              height: 1.0,
                                             ),
-                                        padding: EdgeInsets.zero,
-                                        onPressed: () =>
-                                            _openFilters(controller),
-                                        icon: const Icon(Icons.tune, size: 17),
+                                        decoration: InputDecoration(
+                                          hintText: '搜索 RJ 号、作品名或标签',
+                                          hintStyle: Theme.of(context)
+                                              .textTheme
+                                              .bodyMedium
+                                              ?.copyWith(
+                                                fontSize: 14,
+                                                height: 1.0,
+                                              ),
+                                          border: InputBorder.none,
+                                          isDense: true,
+                                          contentPadding:
+                                              const EdgeInsets.symmetric(
+                                                horizontal: 42,
+                                                vertical: 0,
+                                              ),
+                                        ),
+                                      ),
+                                      const Positioned(
+                                        left: 8,
+                                        child: IgnorePointer(
+                                          child: Icon(Icons.search, size: 17),
+                                        ),
+                                      ),
+                                      Positioned(
+                                        right: 2,
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            if (_query.text.isNotEmpty)
+                                              IconButton(
+                                                key: const ValueKey(
+                                                  'home-search-clear',
+                                                ),
+                                                tooltip: '清除搜索',
+                                                visualDensity:
+                                                    VisualDensity.compact,
+                                                constraints:
+                                                    const BoxConstraints.tightFor(
+                                                      width: 30,
+                                                      height: 30,
+                                                    ),
+                                                padding: EdgeInsets.zero,
+                                                onPressed: () {
+                                                  _query.clear();
+                                                  _editingQuery = true;
+                                                  setState(() {});
+                                                },
+                                                icon: const Icon(
+                                                  Icons.close,
+                                                  size: 17,
+                                                ),
+                                              ),
+                                            if (controller.selectedSource ==
+                                                'asmr-one')
+                                              IconButton(
+                                                key: const ValueKey(
+                                                  'discover-open-filters',
+                                                ),
+                                                tooltip: '筛选与排序',
+                                                visualDensity:
+                                                    VisualDensity.compact,
+                                                constraints:
+                                                    const BoxConstraints.tightFor(
+                                                      width: 30,
+                                                      height: 30,
+                                                    ),
+                                                padding: EdgeInsets.zero,
+                                                onPressed: () =>
+                                                    _openFilters(controller),
+                                                icon: const Icon(
+                                                  Icons.tune,
+                                                  size: 17,
+                                                ),
+                                              ),
+                                          ],
+                                        ),
                                       ),
                                     ],
                                   ),
                                 ),
-                              ],
+                              ),
                             ),
                           ),
                         ),
@@ -342,47 +398,43 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                       Tooltip(
                         message:
                             '当前${controller.selectedSource == 'eara' ? 'Eara' : 'ASMR.ONE'}，长按切换',
-                        child: GlassSurface(
-                          borderRadius: 24,
-                          blurSigma: 24,
-                          color: _homeGlassColor(context),
-                          padding: const EdgeInsets.all(1),
-                          child: InkWell(
-                            key: const ValueKey('home-switch-source'),
-                            customBorder: const CircleBorder(),
-                            onTap: () => _selectSource(
-                              controller,
-                              controller.selectedSource == 'eara'
-                                  ? 'asmr-one'
-                                  : 'eara',
-                            ),
-                            onLongPress: _openSourcePicker,
-                            child: SizedBox.square(
-                              dimension: 38,
-                              child: Stack(
-                                alignment: Alignment.center,
-                                children: [
-                                  Icon(
-                                    Icons.swap_horiz,
-                                    size: 20,
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSurface,
-                                  ),
-                                  Center(
-                                    child: DecoratedBox(
-                                      key: ValueKey(
-                                        'home-source-accent-${controller.selectedSource}',
+                        child: SizedBox(
+                          height: 44,
+                          child: Align(
+                            alignment: Alignment.topCenter,
+                            child: GlassSurface(
+                              borderRadius: 24,
+                              blurSigma: 24,
+                              color: _homeGlassColor(context),
+                              padding: const EdgeInsets.all(1),
+                              child: InkWell(
+                                key: const ValueKey('home-switch-source'),
+                                customBorder: const CircleBorder(),
+                                onTap: () => _selectSource(
+                                  controller,
+                                  controller.selectedSource == 'eara'
+                                      ? 'asmr-one'
+                                      : 'eara',
+                                ),
+                                onLongPress: _openSourcePicker,
+                                child: SizedBox.square(
+                                  dimension: 38,
+                                  child: Stack(
+                                    alignment: Alignment.center,
+                                    children: [
+                                      Icon(
+                                        Icons.swap_horiz,
+                                        size: 20,
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .onSurface,
                                       ),
-                                      decoration: BoxDecoration(
-                                        color:
-                                            (controller.selectedSource == 'eara'
-                                                    ? const Color(0xFFC2185B)
-                                                    : const Color(0xFF168EF2))
-                                                .withValues(alpha: 0.82),
-                                        shape: BoxShape.circle,
-                                        boxShadow: [
-                                          BoxShadow(
+                                      Center(
+                                        child: DecoratedBox(
+                                          key: ValueKey(
+                                            'home-source-accent-${controller.selectedSource}',
+                                          ),
+                                          decoration: BoxDecoration(
                                             color:
                                                 (controller.selectedSource ==
                                                             'eara'
@@ -392,18 +444,35 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                                                         : const Color(
                                                             0xFF168EF2,
                                                           ))
-                                                    .withValues(alpha: 0.45),
-                                            blurRadius: 7,
-                                            spreadRadius: 1,
+                                                    .withValues(alpha: 0.82),
+                                            shape: BoxShape.circle,
+                                            boxShadow: [
+                                              BoxShadow(
+                                                color:
+                                                    (controller.selectedSource ==
+                                                                'eara'
+                                                            ? const Color(
+                                                                0xFFC2185B,
+                                                              )
+                                                            : const Color(
+                                                                0xFF168EF2,
+                                                              ))
+                                                        .withValues(
+                                                          alpha: 0.45,
+                                                        ),
+                                                blurRadius: 7,
+                                                spreadRadius: 1,
+                                              ),
+                                            ],
                                           ),
-                                        ],
+                                          child: const SizedBox.square(
+                                            dimension: 7,
+                                          ),
+                                        ),
                                       ),
-                                      child: const SizedBox.square(
-                                        dimension: 7,
-                                      ),
-                                    ),
+                                    ],
                                   ),
-                                ],
+                                ),
                               ),
                             ),
                           ),
@@ -415,7 +484,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
               ),
               if (showHomeTabs)
                 Positioned(
-                  top: 44,
+                  top: safeAreaTop + _homeSearchExtent,
                   left: 0,
                   right: 0,
                   child: IgnorePointer(
@@ -464,8 +533,6 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     required Set<CardTagCategory> visibleCategories,
     required int minimumCardWidth,
     required bool globalFilterHidesAll,
-    required List<LocalSubtitleEntry> subtitleEntries,
-    required bool showSubtitleEntries,
   }) => _HomeFeedPage(
     key: ValueKey('home-scroll-${page.name}'),
     onLoadMore: () => controller.loadMoreForPage(page),
@@ -473,21 +540,16 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     builder: (context, constraints, scrollController) {
       final hasWorks = works.isNotEmpty;
       final hasError = controller.error != null;
+      final safeAreaBottom = MediaQuery.paddingOf(context).bottom;
       final headerExtent = controller.selectedSource == 'eara'
           ? _homeSearchExtent
           : _homeHeaderExtent;
       final slivers = <Widget>[
-        SliverToBoxAdapter(child: SizedBox(height: headerExtent)),
-        if (showSubtitleEntries)
-          SliverToBoxAdapter(
-            child: _SubtitleSearchShelf(
-              entries: subtitleEntries,
-              onSelect: (entry) {
-                _query.text = entry.rj;
-                _submitSearch(entry.rj);
-              },
-            ),
+        SliverToBoxAdapter(
+          child: SizedBox(
+            height: MediaQuery.paddingOf(context).top + headerExtent,
           ),
+        ),
         if (hasError && controller.results.isEmpty)
           SliverToBoxAdapter(
             child: MaterialBanner(
@@ -547,7 +609,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                   },
                   onTap: widget.library == null
                       ? null
-                      : () => _openWork(context, controller, result),
+                      : () => _openWork(controller, result),
                 );
               },
             ),
@@ -564,7 +626,12 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
             ),
           ),
         SliverToBoxAdapter(
-          child: SizedBox(height: miniPlayerInset(widget.playback)),
+          child: SizedBox(
+            height: mainShellBottomInset(
+              widget.playback,
+              safeAreaBottom: safeAreaBottom,
+            ),
+          ),
         ),
       ];
       return RefreshIndicator(
@@ -586,6 +653,9 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   Widget _buildRecommendationPage({
     required DiscoverHomePage page,
     required List<SourceWork> works,
+    required dynamic settings,
+    required List<CardTagCategory> categoryOrder,
+    required Set<CardTagCategory> visibleCategories,
     required bool enabled,
     required bool loading,
     required bool loadingMore,
@@ -599,6 +669,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     builder: (context, constraints, scrollController) {
       final visibleWorks = enabled ? works : const <SourceWork>[];
       final statusMessage = !enabled ? '此推荐分页已在设置中关闭' : error;
+      final safeAreaBottom = MediaQuery.paddingOf(context).bottom;
       final headerExtent = controller.selectedSource == 'eara'
           ? _homeSearchExtent
           : _homeHeaderExtent;
@@ -609,7 +680,11 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
           controller: scrollController,
           physics: const AlwaysScrollableScrollPhysics(),
           slivers: [
-            SliverToBoxAdapter(child: SizedBox(height: headerExtent)),
+            SliverToBoxAdapter(
+              child: SizedBox(
+                height: MediaQuery.paddingOf(context).top + headerExtent,
+              ),
+            ),
             if (visibleWorks.isEmpty && loading && enabled)
               const SliverFillRemaining(
                 hasScrollBody: false,
@@ -653,10 +728,19 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                   itemBuilder: (context, index) => WorkCard(
                     work: visibleWorks[index],
                     account: widget.account,
+                    orderedCategories: categoryOrder,
+                    visibleCategories: visibleCategories,
+                    categoryColorKeys: settings?.cardTagColors ?? const {},
+                    valueColorKeys: settings?.cardValueColors ?? const {},
+                    colorCardsByAge: settings?.colorCardsByAge ?? false,
                     expandContent: true,
                     homeFeedStyle: true,
-                    onTap: () =>
-                        _openWork(context, controller, visibleWorks[index]),
+                    onTagTap: (tag) {
+                      _query.text = tag;
+                      FocusScope.of(context).unfocus();
+                      controller.search(tag);
+                    },
+                    onTap: () => _openWork(controller, visibleWorks[index]),
                   ),
                 ),
               ),
@@ -672,7 +756,12 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                 ),
               ),
             SliverToBoxAdapter(
-              child: SizedBox(height: miniPlayerInset(widget.playback)),
+              child: SizedBox(
+                height: mainShellBottomInset(
+                  widget.playback,
+                  safeAreaBottom: safeAreaBottom,
+                ),
+              ),
             ),
           ],
         ),
@@ -708,34 +797,62 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   );
 
   Future<void> _openFilters(DiscoverController controller) async {
-    final filters = await showModalBottomSheet<CatalogFilters>(
+    final initialFilters = controller.filters;
+    var draftFilters = initialFilters;
+    await showModalBottomSheet<void>(
       context: context,
+      useRootNavigator: true,
       isScrollControlled: true,
-      showDragHandle: true,
       backgroundColor: Colors.transparent,
-      builder: (_) => GlassSurface(
-        borderRadius: 18,
-        blurSigma: 34,
-        padding: const EdgeInsets.only(top: 8),
-        child: _CatalogFilterSheet(
-          initial: controller.filters,
-          showCatalogOptions:
-              controller.selectedSource == 'asmr-one' &&
-              controller.selectedHomePage == DiscoverHomePage.warehouse,
-          title:
-              controller.selectedSource == 'eara' ||
-                  controller.selectedHomePage != DiscoverHomePage.warehouse
-              ? '字幕筛选'
-              : '排序与筛选',
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            16,
+            16,
+            16,
+            MediaQuery.viewInsetsOf(sheetContext).bottom + 16,
+          ),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: 480,
+                maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.78,
+              ),
+              child: GlassSurface(
+                borderRadius: 24,
+                blurSigma: 24,
+                color: _homeGlassColor(sheetContext),
+                padding: const EdgeInsets.all(16),
+                child: SingleChildScrollView(
+                  child: _CatalogFilterSheet(
+                    initial: initialFilters,
+                    onChanged: (value) => draftFilters = value,
+                    showCatalogOptions:
+                        controller.selectedSource == 'asmr-one' &&
+                        controller.selectedHomePage ==
+                            DiscoverHomePage.warehouse,
+                    title:
+                        controller.selectedSource == 'eara' ||
+                            controller.selectedHomePage !=
+                                DiscoverHomePage.warehouse
+                        ? '字幕筛选'
+                        : '排序与筛选',
+                  ),
+                ),
+              ),
+            ),
+          ),
         ),
       ),
     );
-    if (filters != null) await controller.setFilters(filters);
+    if (!mounted || _sameCatalogFilters(initialFilters, draftFilters)) return;
+    await controller.setFilters(draftFilters);
   }
 
   void _selectSource(DiscoverController controller, String sourceKey) {
     _setHomeTabsVisible(true);
     _query.clear();
+    _editingQuery = false;
     controller.selectSource(sourceKey);
   }
 
@@ -754,6 +871,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     if (controller == null) return;
     final selected = await showModalBottomSheet<String>(
       context: context,
+      useRootNavigator: true,
       showDragHandle: true,
       backgroundColor: Colors.transparent,
       builder: (context) => SafeArea(
@@ -786,39 +904,72 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     if (selected != null && mounted) _selectSource(controller, selected);
   }
 
-  Future<void> _openWork(
-    BuildContext context,
-    DiscoverController controller,
-    SourceWork item,
-  ) async {
+  Future<void> _openWork(DiscoverController controller, SourceWork item) async {
     final library = widget.library;
     if (library == null) return;
     try {
-      await controller.openWork(item);
-      await library.load();
-      final work = await library.works.getWork(item.rj);
-      if (work != null && context.mounted) {
-        await Navigator.of(context).push(
-          MaterialPageRoute<void>(
-            builder: (_) => WorkDetailScreen(
-              work: work,
-              repository: library.works,
-              onChanged: library.load,
-              playback: widget.playback,
-              mediaHeaders: widget.mediaHeaders,
-              account: widget.account,
-              favoriteSourceKey: item.sourceKey,
-              subtitleLibrary: widget.subtitleLibrary,
-            ),
-          ),
-        );
+      Work? cached;
+      for (final candidate in library.library) {
+        if (candidate.rj == item.rj) {
+          cached = candidate;
+          break;
+        }
       }
+      final work = _workForCard(cached, item);
+      if (!mounted) return;
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          settings: const RouteSettings(name: workDetailRouteName),
+          builder: (_) => WorkDetailScreen(
+            work: work,
+            repository: library.works,
+            onChanged: library.load,
+            playback: widget.playback,
+            initialSourceKey: item.sourceKey,
+            onLoadSourceTracks: controller.openWork,
+            developerLogs: controller.developerLogs,
+            mediaHeaders: widget.mediaHeaders,
+            account: widget.account,
+            favoriteSourceKey: item.sourceKey,
+          ),
+        ),
+      );
     } catch (_) {
-      if (context.mounted) {
+      if (mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(const SnackBar(content: Text('打开作品失败，请稍后重试')));
       }
     }
+  }
+
+  Work _workForCard(Work? cached, SourceWork item) {
+    if (cached == null) {
+      return Work(
+        rj: item.rj,
+        title: item.title,
+        sourceWorks: [item],
+        isFavorite: false,
+      );
+    }
+    final sourceExists = cached.sourceWorks.any(
+      (source) =>
+          source.sourceKey == item.sourceKey &&
+          source.sourceId == item.sourceId,
+    );
+    return Work(
+      rj: cached.rj,
+      title: cached.title,
+      sourceWorks: sourceExists
+          ? cached.sourceWorks
+          : [...cached.sourceWorks, item],
+      isFavorite: cached.isFavorite,
+      isCloudFavorite: cached.isCloudFavorite,
+      localFavoriteSources: cached.localFavoriteSources,
+      notes: cached.notes,
+      favoritedAt: cached.favoritedAt,
+      savedUpdatedAt: cached.savedUpdatedAt,
+      listeningState: cached.listeningState,
+    );
   }
 }
 
@@ -837,9 +988,9 @@ class _HomePageTab extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final label = switch (page) {
-      DiscoverHomePage.warehouse => '仓库',
+      DiscoverHomePage.warehouse => '全部',
       DiscoverHomePage.popular => '热门',
-      DiscoverHomePage.personalized => '个性化推荐',
+      DiscoverHomePage.personalized => '推荐',
     };
     return Semantics(
       button: true,
@@ -971,44 +1122,6 @@ class _HomeFeedPageState extends State<_HomeFeedPage>
   }
 }
 
-class _SubtitleSearchShelf extends StatelessWidget {
-  const _SubtitleSearchShelf({required this.entries, required this.onSelect});
-
-  final List<LocalSubtitleEntry> entries;
-  final ValueChanged<LocalSubtitleEntry> onSelect;
-
-  @override
-  Widget build(BuildContext context) => Card(
-    child: ExpansionTile(
-      key: const ValueKey('subtitle-search-results'),
-      leading: const Icon(Icons.subtitles_outlined),
-      title: Text('字幕正文匹配（${entries.length}）'),
-      subtitle: Text(entries.isEmpty ? '未找到字幕正文匹配' : '点击 RJ 号查看对应作品'),
-      children: [
-        for (final entry in entries)
-          ListTile(
-            key: ValueKey('subtitle-search-${entry.rj}-${entry.fileName}'),
-            leading: const Icon(Icons.article_outlined),
-            title: Text(entry.rj),
-            subtitle: Text(
-              '${entry.fileName}\n${_subtitleExcerpt(entry.text)}',
-              maxLines: 3,
-              overflow: TextOverflow.ellipsis,
-            ),
-            onTap: () => onSelect(entry),
-          ),
-      ],
-    ),
-  );
-
-  String _subtitleExcerpt(String text) {
-    final normalized = text.replaceAll(RegExp(r'\s+'), ' ').trim();
-    return normalized.length > 180
-        ? '${normalized.substring(0, 180)}…'
-        : normalized;
-  }
-}
-
 class _LoadMoreCard extends StatelessWidget {
   const _LoadMoreCard({
     required this.loading,
@@ -1035,11 +1148,13 @@ class _LoadMoreCard extends StatelessWidget {
 class _CatalogFilterSheet extends StatefulWidget {
   const _CatalogFilterSheet({
     required this.initial,
+    required this.onChanged,
     required this.showCatalogOptions,
     required this.title,
   });
 
   final CatalogFilters initial;
+  final ValueChanged<CatalogFilters> onChanged;
   final bool showCatalogOptions;
   final String title;
 
@@ -1064,135 +1179,138 @@ class _CatalogFilterSheetState extends State<_CatalogFilterSheet> {
     super.dispose();
   }
 
+  void _updateFilters(CatalogFilters value) {
+    setState(() => _filters = value);
+    widget.onChanged(value);
+  }
+
   @override
-  Widget build(BuildContext context) => SafeArea(
-    child: Padding(
-      padding: EdgeInsets.fromLTRB(
-        20,
-        4,
-        20,
-        MediaQuery.viewInsetsOf(context).bottom + 20,
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(widget.title, style: Theme.of(context).textTheme.titleMedium),
-          if (widget.showCatalogOptions) ...[
-            const SizedBox(height: 10),
-            DropdownButtonFormField<CatalogSortOption>(
-              key: const ValueKey('discover-sort-option'),
-              initialValue: _filters.sort,
-              decoration: const InputDecoration(labelText: '排序方式'),
-              dropdownColor: Theme.of(context).colorScheme.surface
-                  .withValues(alpha: 0.84),
-              items: [
-                for (final option in CatalogSortOption.values)
-                  DropdownMenuItem(value: option, child: Text(option.label)),
-              ],
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(widget.title, style: textTheme.titleMedium),
+        if (widget.showCatalogOptions) ...[
+          const SizedBox(height: 12),
+          Text('排序方式', style: textTheme.labelMedium),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 2,
+            children: [
+              for (final option in CatalogSortOption.values)
+                ChoiceChip(
+                  key: ValueKey('discover-sort-${option.name}'),
+                  label: Text(option.label),
+                  selected: _filters.sort == option,
+                  showCheckmark: false,
+                  visualDensity: VisualDensity.compact,
+                  backgroundColor: colors.surface.withValues(alpha: 0.20),
+                  selectedColor: colors.primary.withValues(alpha: 0.18),
+                  side: BorderSide(
+                    color: colors.outline.withValues(alpha: 0.18),
+                  ),
+                  onSelected: (_) =>
+                      _updateFilters(_filters.copyWith(sort: option)),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            children: [
+              for (final direction in SortDirection.values)
+                ChoiceChip(
+                  key: ValueKey('discover-direction-${direction.name}'),
+                  label: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        direction == SortDirection.ascending
+                            ? Icons.arrow_upward
+                            : Icons.arrow_downward,
+                        size: 16,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(direction.label),
+                    ],
+                  ),
+                  selected: _filters.direction == direction,
+                  showCheckmark: false,
+                  visualDensity: VisualDensity.compact,
+                  backgroundColor: colors.surface.withValues(alpha: 0.20),
+                  selectedColor: colors.primary.withValues(alpha: 0.18),
+                  side: BorderSide(
+                    color: colors.outline.withValues(alpha: 0.18),
+                  ),
+                  onSelected: (_) =>
+                      _updateFilters(_filters.copyWith(direction: direction)),
+                ),
+            ],
+          ),
+          if (_filters.sort == CatalogSortOption.random) ...[
+            const SizedBox(height: 8),
+            TextField(
+              controller: _seed,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(labelText: '随机种子'),
               onChanged: (value) {
-                if (value != null) {
-                  setState(() => _filters = _filters.copyWith(sort: value));
+                final seed = int.tryParse(value);
+                if (seed != null) {
+                  _updateFilters(_filters.copyWith(randomSeed: seed));
                 }
               },
             ),
-            const SizedBox(height: 10),
-            SegmentedButton<SortDirection>(
-              segments: const [
-                ButtonSegment(
-                  value: SortDirection.ascending,
-                  label: Text('升序'),
-                  icon: Icon(Icons.arrow_upward),
-                ),
-                ButtonSegment(
-                  value: SortDirection.descending,
-                  label: Text('降序'),
-                  icon: Icon(Icons.arrow_downward),
-                ),
-              ],
-              selected: {_filters.direction},
-              onSelectionChanged: (value) => setState(
-                () => _filters = _filters.copyWith(direction: value.first),
-              ),
-            ),
-            if (_filters.sort == CatalogSortOption.random) ...[
-              const SizedBox(height: 10),
-              TextField(
-                controller: _seed,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: '随机种子'),
-              ),
-            ],
           ],
-          Material(
-            color: Colors.transparent,
-            child: SwitchListTile(
-              contentPadding: const EdgeInsets.symmetric(horizontal: 8),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(8),
-              ),
-              tileColor: Theme.of(context).colorScheme.surface
-                  .withValues(alpha: 0.12),
-              key: const ValueKey('discover-subtitle-filter'),
-              title: const Text('有字幕作品'),
-              value: _filters.hasSubtitle,
-              onChanged: (value) => setState(
-                () => _filters = _filters.copyWith(hasSubtitle: value),
-              ),
-            ),
-          ),
-          const SizedBox(height: 4),
-          if (widget.showCatalogOptions) ...[
-            const SizedBox(height: 4),
-            Material(
-              color: Colors.transparent,
-              child: SwitchListTile(
-                contentPadding: const EdgeInsets.symmetric(horizontal: 8),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                tileColor: Theme.of(context).colorScheme.surface
-                    .withValues(alpha: 0.12),
-                key: const ValueKey('discover-translation-filter'),
-                title: const Text('只看翻译版'),
-                value: _filters.translationOnly,
-                onChanged: (value) => setState(
-                  () => _filters = _filters.copyWith(translationOnly: value),
-                ),
-              ),
-            ),
-          ],
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              TextButton(
-                onPressed: () => Navigator.pop(context),
-                style: TextButton.styleFrom(
-                  backgroundColor: Theme.of(context).colorScheme.surface
-                      .withValues(alpha: 0.26),
-                ),
-                child: const Text('取消'),
-              ),
-              const Spacer(),
-              FilledButton(
-                key: const ValueKey('discover-apply-filters'),
-                onPressed: () {
-                  final seed = int.tryParse(_seed.text);
-                  Navigator.pop(
-                    context,
-                    _filters.copyWith(randomSeed: seed ?? _filters.randomSeed),
-                  );
-                },
-                style: FilledButton.styleFrom(
-                  backgroundColor: Theme.of(context).colorScheme.primary
-                      .withValues(alpha: 0.84),
-                ),
-                child: const Text('应用'),
-              ),
-            ],
-          ),
         ],
-      ),
-    ),
-  );
+        const SizedBox(height: 10),
+        GlassSurface(
+          borderRadius: 14,
+          blurSigma: 18,
+          color: Colors.white.withValues(alpha: isDark ? 0.09 : 0.16),
+          child: Material(
+            color: Colors.transparent,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SwitchListTile(
+                  key: const ValueKey('discover-subtitle-filter'),
+                  dense: true,
+                  visualDensity: VisualDensity.compact,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 6),
+                  title: const Text('有字幕作品'),
+                  value: _filters.hasSubtitle,
+                  onChanged: (value) =>
+                      _updateFilters(_filters.copyWith(hasSubtitle: value)),
+                ),
+                if (widget.showCatalogOptions) ...[
+                  Divider(
+                    height: 1,
+                    indent: 12,
+                    endIndent: 12,
+                    color: colors.outline.withValues(alpha: 0.16),
+                  ),
+                  SwitchListTile(
+                    key: const ValueKey('discover-translation-filter'),
+                    dense: true,
+                    visualDensity: VisualDensity.compact,
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 6),
+                    title: const Text('只看翻译版'),
+                    value: _filters.translationOnly,
+                    onChanged: (value) => _updateFilters(
+                      _filters.copyWith(translationOnly: value),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
 }

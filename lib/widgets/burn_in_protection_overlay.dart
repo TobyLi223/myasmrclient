@@ -26,16 +26,33 @@ class BurnInProtectionOverlay extends StatefulWidget {
       _BurnInProtectionOverlayState();
 }
 
-class _BurnInProtectionOverlayState extends State<BurnInProtectionOverlay> {
+class _BurnInProtectionOverlayState extends State<BurnInProtectionOverlay>
+    with WidgetsBindingObserver {
   Timer? _idleTimer;
   bool _visible = false;
+  bool _isForeground = true;
 
   bool get _shouldRun => widget.enabled && widget.isPlaying;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _restartTimer();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _isForeground = true;
+      _visible = false;
+      _restartTimer();
+      if (mounted) setState(() {});
+      return;
+    }
+    _isForeground = false;
+    _idleTimer?.cancel();
+    if (mounted) setState(() => _visible = false);
   }
 
   @override
@@ -51,18 +68,21 @@ class _BurnInProtectionOverlayState extends State<BurnInProtectionOverlay> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _idleTimer?.cancel();
     super.dispose();
   }
 
   void _restartTimer() {
     _idleTimer?.cancel();
-    if (!_shouldRun || widget.idleTimeout <= Duration.zero) {
+    if (!_isForeground || !_shouldRun || widget.idleTimeout <= Duration.zero) {
       if (_visible && mounted) setState(() => _visible = false);
       return;
     }
     _idleTimer = Timer(widget.idleTimeout, () {
-      if (mounted && _shouldRun) setState(() => _visible = true);
+      if (mounted && _isForeground && _shouldRun) {
+        setState(() => _visible = true);
+      }
     });
   }
 
@@ -73,23 +93,25 @@ class _BurnInProtectionOverlayState extends State<BurnInProtectionOverlay> {
   }
 
   @override
-  Widget build(BuildContext context) => Listener(
-    behavior: HitTestBehavior.deferToChild,
-    onPointerDown: (_) => _handleTouch(),
-    child: Stack(
-      fit: StackFit.expand,
-      children: [
-        widget.child,
-        if (_visible && _shouldRun)
-          Positioned.fill(
-            child: GestureDetector(
-              key: const ValueKey('burn-in-protection-overlay'),
-              behavior: HitTestBehavior.opaque,
-              onTap: _handleTouch,
-              child: const ColoredBox(color: Color(0xFF000000)),
+  Widget build(BuildContext context) {
+    return Listener(
+      behavior: HitTestBehavior.deferToChild,
+      onPointerDown: (_) => _handleTouch(),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          widget.child,
+          if (_isForeground && _visible && _shouldRun)
+            Positioned.fill(
+              child: GestureDetector(
+                key: const ValueKey('burn-in-protection-overlay'),
+                behavior: HitTestBehavior.opaque,
+                onTap: _handleTouch,
+                child: const ColoredBox(color: Color(0xFF000000)),
+              ),
             ),
-          ),
-      ],
-    ),
-  );
+        ],
+      ),
+    );
+  }
 }

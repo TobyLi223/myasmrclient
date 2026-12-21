@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'media_auth_policy.dart';
 import 'source_host_policy.dart';
 import 'track_node.dart';
 
@@ -9,6 +10,36 @@ Map<String, String> mediaRequestHeaders(Uri uri) =>
     isJapaneseAsmrRefererHost(uri)
     ? const {'Referer': 'https://japaneseasmr.com/'}
     : const {};
+
+Map<String, String> imageRequestHeaders(
+  Uri uri, {
+  String? sourceKey,
+  Map<String, String> suppliedHeaders = const {},
+}) {
+  final headers = <String, String>{...mediaRequestHeaders(uri)};
+  for (final entry in suppliedHeaders.entries) {
+    final name = entry.key.toLowerCase().trim();
+    if (name == 'authorization') {
+      if (sourceKey != null &&
+          maySendAsmrOneToken(sourceKey: sourceKey, uri: uri)) {
+        headers[name] = entry.value;
+      }
+      continue;
+    }
+    if (const {
+      'cookie',
+      'cookie2',
+      'set-cookie',
+      'proxy-authorization',
+    }.contains(name)) {
+      continue;
+    }
+    if (const {'accept', 'accept-language', 'user-agent'}.contains(name)) {
+      headers[name] = entry.value;
+    }
+  }
+  return headers;
+}
 
 MediaKind classifyMedia(TrackNode track) {
   final type = track.type.trim().toLowerCase();

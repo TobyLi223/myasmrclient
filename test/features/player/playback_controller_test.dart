@@ -153,14 +153,40 @@ void main() {
     await controller.dispose();
   });
   test(
-    'explicit track selection takes precedence over saved playback state',
+    'ASMR.ONE track selection keeps the tapped index and starts at zero',
     () async {
-      await seed();
+      const asmrTracks = [
+        AudioTrack(
+          rj: 'RJ001234',
+          sourceKey: 'asmr-one',
+          sourceId: 'one',
+          trackKey: '1',
+          title: 'One',
+          uri: 'https://media.example/1.mp3',
+        ),
+        AudioTrack(
+          rj: 'RJ001234',
+          sourceKey: 'asmr-one',
+          sourceId: 'one',
+          trackKey: '2',
+          title: 'Two',
+          uri: 'https://media.example/2.mp3',
+        ),
+      ];
+      await repository.upsertSourceWork(
+        const SourceWork(
+          sourceKey: 'asmr-one',
+          sourceId: 'one',
+          rj: 'RJ001234',
+          title: 'Work',
+          coverUrl: 'https://media.example/cover.jpg',
+        ),
+      );
       await repository.savePlaybackState(
         PlaybackState(
           rj: 'RJ001234',
-          sourceKey: 'japanese-asmr',
-          sourceId: 'w1',
+          sourceKey: 'asmr-one',
+          sourceId: 'one',
           trackKey: '1',
           position: const Duration(seconds: 42),
           updatedAt: DateTime.utc(2026),
@@ -169,9 +195,11 @@ void main() {
       final audio = FakeAudioPlaybackService();
       final controller = PlaybackController(works: repository, audio: audio);
 
-      await controller.playQueue(queue, initialIndex: 1);
+      await controller.playQueue(asmrTracks, initialIndex: 1);
 
+      expect(controller.currentIndex, 1);
       expect(controller.currentTrack?.trackKey, '2');
+      expect(controller.position, Duration.zero);
       expect(audio.lastLoadedUri, Uri.parse('https://media.example/2.mp3'));
       expect(audio.lastSeek, isNull);
       expect(audio.playCount, 1);
@@ -188,6 +216,22 @@ void main() {
     expect(audio.playCount, 0);
     expect(controller.errorMessage, 'queue load failed');
     await controller.dispose();
+  });
+
+  test('clears the loading indicator when playback starts', () async {
+    final audio = FakeAudioPlaybackService();
+    final controller = PlaybackController(works: repository, audio: audio);
+    try {
+      audio.loading.add(true);
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.isLoading, isTrue);
+
+      audio.playing.add(true);
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.isLoading, isFalse);
+    } finally {
+      await controller.dispose();
+    }
   });
   test('passes a 403 source error to the playback UI', () async {
     await seed();
@@ -342,10 +386,9 @@ void main() {
       streamHeadersFor(Uri.parse('https://v.weeab0o.xyz/RJ01778894.m3u8')),
       {'Referer': 'https://japaneseasmr.com/'},
     );
-    expect(
-      streamHeadersFor(Uri.parse('https://pic.weeabo0.xyz/a.mp3')),
-      isEmpty,
-    );
+    expect(streamHeadersFor(Uri.parse('https://pic.weeabo0.xyz/a.mp3')), {
+      'Referer': 'https://japaneseasmr.com/',
+    });
     expect(
       streamHeadersFor(Uri.parse('https://sub.japaneseasmr.com/a.mp3')),
       isEmpty,

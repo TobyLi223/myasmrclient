@@ -1,12 +1,15 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import '../../app/developer_log.dart';
 import '../../data/local/account_session_store.dart';
 import '../../data/local/app_database.dart';
 import '../../data/local/work_repository.dart';
 import '../../data/remote/asmr_one_repository.dart';
 import '../../domain/rj_number.dart';
+import '../../domain/saved_work_options.dart';
 import '../../domain/source_work.dart';
 import '../../domain/work.dart';
 
@@ -23,17 +26,22 @@ class CloudPlaylistSyncResult {
 }
 
 class AsmrOneAccountController extends ChangeNotifier {
+  static const otherSourcePlaylistName = '来自其他源';
+  static const officialFavouritesFolderId = '__OFFICIAL_FAVOURITES__';
+
   AsmrOneAccountController({
     required this.repository,
     required this.sessionStore,
     required this.works,
     required this.database,
+    this.developerLogs,
   });
 
   final AsmrOneRepository repository;
   final AccountTokenStore sessionStore;
   final WorkRepository works;
   final AppDatabase database;
+  final DeveloperLogService? developerLogs;
   String? token;
   String? userName;
   String? error;
@@ -47,10 +55,24 @@ class AsmrOneAccountController extends ChangeNotifier {
   List<AsmrOnePlaylist> cloudPlaylists = const [];
   String? selectedCloudPlaylistId;
   List<Work> cloudPlaylistWorks = const [];
+  final Set<String> _officialFavouriteRjs = {};
   Future<void> Function()? onCloudFavoritesChanged;
   bool isSyncingOtherFavorites = false;
 
   bool get isLoggedIn => token != null && token!.isNotEmpty;
+  bool get isOfficialFavouritesSelected =>
+      selectedCloudPlaylistId == officialFavouritesFolderId;
+  bool hasOfficialFavourite(String rj) =>
+      _officialFavouriteRjs.contains(normalizeRj(rj));
+
+  void _log(
+    String message, {
+    DeveloperLogLevel level = DeveloperLogLevel.info,
+  }) {
+    final logs = developerLogs;
+    if (logs == null) return;
+    unawaited(logs.record(message, level: level).catchError((_) {}));
+  }
 
   void setShowCloudPlaylists(bool value) {
     if (showCloudPlaylists == value) return;
@@ -59,6 +81,7 @@ class AsmrOneAccountController extends ChangeNotifier {
   }
 
   Future<void> loadSession() async {
+    _log('账户会话读取开始');
     isLoading = true;
     String? stored;
     notifyListeners();
@@ -69,7 +92,12 @@ class AsmrOneAccountController extends ChangeNotifier {
       error = null;
     } catch (_) {
       error = '读取本地账户信息失败，请检查应用的安全存储权限';
+      _log(
+        '账户会话读取失败',
+        level: DeveloperLogLevel.warning,
+      );
     } finally {
+      _log('账户会话读取完成 stored=${stored != null && stored.isNotEmpty}');
       isLoading = false;
       notifyListeners();
     }
@@ -78,6 +106,7 @@ class AsmrOneAccountController extends ChangeNotifier {
   Future<void> validateSession() async {
     final stored = token;
     if (stored == null) return;
+    _log('账户会话验证开始');
     isLoading = true;
     error = null;
     notifyListeners();
@@ -85,7 +114,14 @@ class AsmrOneAccountController extends ChangeNotifier {
       final user = await repository.getCurrentUser(stored);
       userName = _displayName(user);
       await loadCloudPlaylists();
+      await syncPendingEaraFavorites();
+      await syncPersonalReviews();
+      _log('账户会话验证成功');
     } catch (exception) {
+      _log(
+        '账户会话验证失败 errorType=${exception.runtimeType}',
+        level: DeveloperLogLevel.warning,
+      );
       if (exception is AsmrOneHttpException &&
           (exception.statusCode == 401 || exception.statusCode == 403)) {
         await sessionStore.clear();
@@ -101,6 +137,7 @@ class AsmrOneAccountController extends ChangeNotifier {
   }
 
   Future<void> login(String name, String password) async {
+    _log('账户登录请求开始');
     isLoading = true;
     error = null;
     notifyListeners();
@@ -110,7 +147,14 @@ class AsmrOneAccountController extends ChangeNotifier {
       token = session.token;
       userName = _displayName(session.user) ?? name;
       await loadCloudPlaylists();
-    } catch (_) {
+      await syncPendingEaraFavorites();
+      await syncPersonalReviews();
+      _log('账户登录成功');
+    } catch (exception) {
+      _log(
+        '账户登录失败 errorType=${exception.runtimeType}',
+        level: DeveloperLogLevel.warning,
+      );
       error = '登录失败，请检查用户名、密码和网络连接';
     } finally {
       isLoading = false;
@@ -119,6 +163,7 @@ class AsmrOneAccountController extends ChangeNotifier {
   }
 
   Future<void> logout() async {
+    _log('账户登出开始');
     await sessionStore.clear();
     token = null;
     userName = null;
@@ -126,8 +171,10 @@ class AsmrOneAccountController extends ChangeNotifier {
     cloudPlaylists = const [];
     selectedCloudPlaylistId = null;
     cloudPlaylistWorks = const [];
+    _officialFavouriteRjs.clear();
     cloudPlaylistError = null;
     showCloudPlaylists = false;
+    _log('账户登出完成');
     notifyListeners();
   }
 
@@ -136,6 +183,8 @@ class AsmrOneAccountController extends ChangeNotifier {
     if (accessToken == null || accessToken.isEmpty || isLoadingCloudPlaylists) {
       return;
     }
+    final requestedSelectedPlaylistId = selectedCloudPlaylistId;
+    _log('云端歌单加载开始');
     isLoadingCloudPlaylists = true;
     cloudPlaylistError = null;
     notifyListeners();
@@ -147,13 +196,15 @@ class AsmrOneAccountController extends ChangeNotifier {
       final cachedRows = await works.listAccountPlaylists('asmr-one');
       if (cachedRows.isNotEmpty) {
         cloudPlaylists = cachedRows.map(_playlistFromCache).toList();
-        if (!cloudPlaylists.any(
-          (playlist) => playlist.id == selectedCloudPlaylistId,
-        )) {
-          selectedCloudPlaylistId = cloudPlaylists.first.id;
+        if (selectedCloudPlaylistId != officialFavouritesFolderId &&
+            !cloudPlaylists.any(
+              (playlist) => playlist.id == selectedCloudPlaylistId,
+            )) {
+          selectedCloudPlaylistId = officialFavouritesFolderId;
         }
         final cachedSelectedId = selectedCloudPlaylistId;
-        if (cachedSelectedId != null) {
+        if (cachedSelectedId != null &&
+            cachedSelectedId != officialFavouritesFolderId) {
           await _loadCachedPlaylistWorks(cachedSelectedId);
         }
         notifyListeners();
@@ -185,22 +236,37 @@ class AsmrOneAccountController extends ChangeNotifier {
             )
             .toList(),
       );
-      if (!playlists.any(
-        (playlist) => playlist.id == selectedCloudPlaylistId,
-      )) {
-        selectedCloudPlaylistId = playlists.isEmpty ? null : playlists.first.id;
+      if (requestedSelectedPlaylistId == null ||
+          requestedSelectedPlaylistId == officialFavouritesFolderId ||
+          !playlists.any(
+            (playlist) => playlist.id == requestedSelectedPlaylistId,
+          )) {
+        selectedCloudPlaylistId = officialFavouritesFolderId;
+      } else {
+        selectedCloudPlaylistId = requestedSelectedPlaylistId;
       }
       final likedPlaylist = _likedPlaylist;
-      if (likedPlaylist != null) {
+      if (likedPlaylist != null &&
+          selectedCloudPlaylistId != likedPlaylist.id) {
         await _loadCloudPlaylistWorks(accessToken, likedPlaylist.id);
       }
       final selectedId = selectedCloudPlaylistId;
-      if (selectedId == null || selectedId == likedPlaylist?.id) {
+      if (selectedId == officialFavouritesFolderId) {
+        await _loadOfficialFavourites(accessToken);
+      } else if (selectedId == null) {
         cloudPlaylistWorks = const [];
       } else {
         await _loadCloudPlaylistWorks(accessToken, selectedId);
       }
-    } catch (_) {
+      _log(
+        '云端歌单加载完成 playlists=${cloudPlaylists.length} '
+        'works=${cloudPlaylistWorks.length}',
+      );
+    } catch (error) {
+      _log(
+        '云端歌单加载失败 errorType=${error.runtimeType}',
+        level: DeveloperLogLevel.warning,
+      );
       cloudPlaylistError = '无法加载账户歌单，请检查网络后重试';
     } finally {
       isLoadingCloudPlaylists = false;
@@ -215,6 +281,9 @@ class AsmrOneAccountController extends ChangeNotifier {
       return;
     }
     selectedCloudPlaylistId = playlistId;
+    _log(
+      '云端歌单切换 target=${playlistId == officialFavouritesFolderId ? 'official-favourites' : playlistId == null ? 'none' : 'playlist'}',
+    );
     cloudPlaylistWorks = const [];
     cloudPlaylistError = null;
     final accessToken = token;
@@ -222,7 +291,57 @@ class AsmrOneAccountController extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    await _loadCloudPlaylistWorks(accessToken, playlistId);
+    if (playlistId == officialFavouritesFolderId) {
+      await _loadOfficialFavourites(accessToken);
+    } else {
+      await _loadCloudPlaylistWorks(accessToken, playlistId);
+    }
+  }
+
+  Future<void> _loadOfficialFavourites(String accessToken) async {
+    isLoadingCloudPlaylistWorks = true;
+    cloudPlaylistError = null;
+    notifyListeners();
+    try {
+      final loadedWorks = <String, Work>{};
+      final favouriteRjs = <String>{};
+      var pageNumber = 1;
+      while (true) {
+        final page = await repository.listReviews(
+          accessToken,
+          page: pageNumber,
+        );
+        for (final source in page.items) {
+          if (source.rj.isEmpty || source.sourceId.isEmpty) continue;
+          final metadata = _metadata(source.metadataJson);
+          favouriteRjs.add(source.rj);
+          await works.upsertSourceWork(source);
+          await works.setPersonalReview(
+            source.rj,
+            rating: _readRating(
+              metadata['rating'] ??
+                  metadata['userRating'] ??
+                  metadata['user_rating'],
+            ),
+            reviewText: (metadata['review_text'] ?? metadata['reviewText'])
+                ?.toString(),
+          );
+          final work = await works.getWork(source.rj);
+          if (work != null) loadedWorks[work.rj] = work;
+        }
+        if (!page.hasNextPage) break;
+        pageNumber++;
+      }
+      _officialFavouriteRjs
+        ..clear()
+        ..addAll(favouriteRjs);
+      cloudPlaylistWorks = loadedWorks.values.toList(growable: false);
+    } catch (_) {
+      cloudPlaylistError = '无法加载 ASMR.ONE 官方收藏，请稍后重试';
+    } finally {
+      isLoadingCloudPlaylistWorks = false;
+      notifyListeners();
+    }
   }
 
   Future<void> refreshSelectedCloudPlaylist() async {
@@ -500,17 +619,13 @@ class AsmrOneAccountController extends ChangeNotifier {
         (await cloudPlaylistMembershipsFor(rj)).contains(playlistId);
     if (knownMembership != isMember) {
       if (isMember) {
-        await repository.addWorksToPlaylist(
-          accessToken,
-          playlistId,
-          [source.sourceId],
-        );
+        await repository.addWorksToPlaylist(accessToken, playlistId, [
+          source.sourceId,
+        ]);
       } else {
-        await repository.removeWorksFromPlaylist(
-          accessToken,
-          playlistId,
-          [source.sourceId],
-        );
+        await repository.removeWorksFromPlaylist(accessToken, playlistId, [
+          source.sourceId,
+        ]);
       }
     }
     await works.setAccountPlaylistMembership(
@@ -528,22 +643,264 @@ class AsmrOneAccountController extends ChangeNotifier {
     } else {
       notifyListeners();
     }
+    _log(
+      '云端歌单成员更新 source=asmr-one isMember=$isMember',
+    );
   }
 
-  Future<void> setAsmrOneFavorite(String rj, bool isFavorite) async {
-    if (token == null || token!.isEmpty) {
-      throw StateError('请先登录 ASMR.ONE 账户以同步“我喜欢的”');
+  Future<bool> setAsmrOneFavorite(String rj, bool isFavorite) async {
+    final normalizedRj = normalizeRj(rj);
+    await works.setFavorite(normalizedRj, isFavorite, sourceKey: 'local');
+    await onCloudFavoritesChanged?.call();
+    _log('本地收藏更新 source=asmr-one isFavorite=$isFavorite rj=$normalizedRj');
+    final synced = await setAsmrOneOfficialFavourite(normalizedRj, isFavorite);
+    _log('官方收藏同步完成 isFavorite=$isFavorite success=$synced rj=$normalizedRj');
+    return synced;
+  }
+
+  Future<bool> setAsmrOneOfficialFavourite(String rj, bool isFavorite) async {
+    final normalizedRj = normalizeRj(rj);
+    final accessToken = token;
+    if (accessToken == null || accessToken.isEmpty) return false;
+    try {
+      final source = await _resolveAsmrOneWork(normalizedRj);
+      final workId = int.tryParse(source?.sourceId ?? '');
+      if (workId == null) return false;
+      final work = await works.getWork(normalizedRj);
+      final hasReview =
+          work?.personalRating != null ||
+          (work?.personalReview?.trim().isNotEmpty ?? false);
+      if (isFavorite) {
+        await repository.setReviewProgress(
+          accessToken,
+          workId: workId,
+          progress: ListeningState.marked.key,
+        );
+      } else if (hasReview) {
+        await repository.setReviewProgress(
+          accessToken,
+          workId: workId,
+          progress: null,
+        );
+      } else {
+        await repository.deleteReview(accessToken, workId: workId);
+      }
+      if (isFavorite) {
+        _officialFavouriteRjs.add(normalizedRj);
+      } else {
+        _officialFavouriteRjs.remove(normalizedRj);
+      }
+      await onCloudFavoritesChanged?.call();
+      if (isOfficialFavouritesSelected) {
+        await _loadOfficialFavourites(accessToken);
+      }
+      return true;
+    } catch (exception) {
+      _log(
+        '官方收藏同步失败 errorType=${exception.runtimeType} rj=$normalizedRj',
+        level: DeveloperLogLevel.warning,
+      );
+      return false;
     }
-    if (_likedPlaylist == null) await loadCloudPlaylists();
-    final playlist = _likedPlaylist;
-    if (playlist == null) {
-      throw StateError(cloudPlaylistError ?? '账户中没有“我喜欢的”系统歌单');
+  }
+
+  Future<bool> setEaraFavorite(String rjInput, bool isFavorite) async {
+    final rj = normalizeRj(rjInput);
+    await works.setFavorite(rj, isFavorite, sourceKey: 'eara');
+    _log('本地收藏更新 source=eara isFavorite=$isFavorite rj=$rj');
+    if (!isLoggedIn) {
+      _log('跨源收藏同步跳过 reason=not-logged-in rj=$rj');
+      return false;
     }
-    await setCloudPlaylistMembership(
-      playlistId: playlist.id,
-      rj: rj,
-      isMember: isFavorite,
+    try {
+      final source = await _resolveAsmrOneWork(rj);
+      if (source == null) return false;
+      final playlist = isFavorite
+          ? await _ensureOtherSourcePlaylist()
+          : cloudPlaylists.cast<AsmrOnePlaylist?>().firstWhere(
+              (item) =>
+                  item?.name == otherSourcePlaylistName &&
+                  canManageCloudPlaylistWorks(item!),
+              orElse: () => null,
+            );
+      if (playlist == null) return false;
+      final cachedMemberships = await works.listAccountPlaylistRjs(
+        'asmr-one',
+        playlist.id,
+      );
+      if (isFavorite && cachedMemberships.contains(rj)) return false;
+      if (isFavorite) {
+        await repository.addWorksToPlaylist(token!, playlist.id, [
+          source.sourceId,
+        ]);
+      } else {
+        await repository.removeWorksFromPlaylist(token!, playlist.id, [
+          source.sourceId,
+        ]);
+      }
+      await works.cacheAccountPlaylist(
+        sourceKey: 'asmr-one',
+        playlistId: playlist.id,
+        name: playlist.name,
+        metadataJson: jsonEncode(playlist.toJson()),
+      );
+      await works.setAccountPlaylistMembership(
+        sourceKey: 'asmr-one',
+        playlistId: playlist.id,
+        rjInput: rj,
+        isMember: isFavorite,
+      );
+      if (selectedCloudPlaylistId == playlist.id) {
+        await refreshSelectedCloudPlaylist();
+      }
+      notifyListeners();
+      _log(
+        '跨源收藏同步完成 source=eara matched=true '
+        'isFavorite=$isFavorite rj=$rj',
+      );
+      return isFavorite;
+    } catch (exception) {
+      _log(
+        '跨源收藏同步失败 errorType=${exception.runtimeType} rj=$rj',
+        level: DeveloperLogLevel.warning,
+      );
+      return false;
+    }
+  }
+
+  Future<void> syncPendingEaraFavorites() async {
+    if (!isLoggedIn) return;
+    final rjs = await works.listSourceFavoriteRjs('eara');
+    _log('跨源收藏待同步 count=${rjs.length}');
+    for (final rj in rjs) {
+      await setEaraFavorite(rj, true);
+    }
+  }
+
+  Future<void> syncPersonalReviews() async {
+    final accessToken = token;
+    if (accessToken == null || accessToken.isEmpty) return;
+    var imported = 0;
+    try {
+      var pageNumber = 1;
+      while (true) {
+        final page = await repository.listReviews(
+          accessToken,
+          page: pageNumber,
+        );
+        for (final source in page.items) {
+          imported++;
+          final metadata = _metadata(source.metadataJson);
+          await works.upsertSourceWork(source);
+          await works.setPersonalReview(
+            source.rj,
+            rating: _readRating(
+              metadata['rating'] ??
+                  metadata['userRating'] ??
+                  metadata['user_rating'],
+            ),
+            reviewText: (metadata['review_text'] ?? metadata['reviewText'])
+                ?.toString(),
+          );
+          final progress = metadata['progress']?.toString();
+          final state = ListeningState.values.where(
+            (value) => value.key == progress,
+          );
+          if (state.isNotEmpty) {
+            final local = await works.getWork(source.rj);
+            if (local?.isFavorite == true) {
+              await works.setListeningState(source.rj, state.first);
+            }
+          }
+        }
+        if (!page.hasNextPage) break;
+        pageNumber++;
+      }
+      _log('个人评价同步完成 imported=$imported');
+    } catch (exception) {
+      _log(
+        '个人评价同步失败 imported=$imported errorType=${exception.runtimeType}',
+        level: DeveloperLogLevel.warning,
+      );
+      // Review import is best-effort and must not invalidate login.
+    }
+  }
+
+  Future<bool> setPersonalReview(
+    String rjInput, {
+    required double? rating,
+    required String? reviewText,
+  }) async {
+    final rj = normalizeRj(rjInput);
+    final normalizedText = reviewText?.trim();
+    await works.setPersonalReview(
+      rj,
+      rating: rating,
+      reviewText: normalizedText == null || normalizedText.isEmpty
+          ? null
+          : normalizedText,
     );
+    _log(
+      '个人评价本地更新 rj=$rj hasRating=${rating != null} '
+      'reviewLength=${normalizedText?.length ?? 0}',
+    );
+    final accessToken = token;
+    if (accessToken == null || accessToken.isEmpty) return false;
+    try {
+      final source = await _resolveAsmrOneWork(rj);
+      final workId = int.tryParse(source?.sourceId ?? '');
+      if (workId == null) return false;
+      if (rating == null &&
+          (normalizedText == null || normalizedText.isEmpty)) {
+        await repository.deleteReview(accessToken, workId: workId);
+      } else {
+        await repository.saveReview(
+          accessToken,
+          workId: workId,
+          rating: rating,
+          reviewText: normalizedText,
+          progress: hasOfficialFavourite(rj) ? ListeningState.marked.key : null,
+        );
+      }
+      return true;
+    } catch (exception) {
+      _log(
+        '个人评价云端同步失败 errorType=${exception.runtimeType} rj=$rj',
+        level: DeveloperLogLevel.warning,
+      );
+      return false;
+    }
+  }
+
+  Future<AsmrOnePlaylist> _ensureOtherSourcePlaylist() async {
+    if (cloudPlaylists.isEmpty) await loadCloudPlaylists();
+    if (cloudPlaylistError != null) {
+      throw StateError(cloudPlaylistError!);
+    }
+    AsmrOnePlaylist? findOwned() {
+      for (final playlist in cloudPlaylists) {
+        if (playlist.name == otherSourcePlaylistName &&
+            canManageCloudPlaylistWorks(playlist)) {
+          return playlist;
+        }
+      }
+      return null;
+    }
+
+    final existing = findOwned();
+    if (existing != null) return existing;
+    await repository.createPlaylist(
+      token!,
+      name: otherSourcePlaylistName,
+      description: '从 Eara 等其他音频来源匹配并同步的作品',
+      privacy: 0,
+    );
+    await loadCloudPlaylists();
+    final created = findOwned();
+    if (created == null) {
+      throw StateError('云端歌单创建后未能刷新，请稍后重试');
+    }
+    return created;
   }
 
   Future<CloudPlaylistSyncResult> syncOtherSourceFavoritesToPlaylist(
@@ -568,7 +925,9 @@ class AsmrOneAccountController extends ChangeNotifier {
     cloudPlaylistError = null;
     notifyListeners();
     try {
-      final favorites = await works.listSavedFromOtherSources();
+      final favorites = playlist.name == otherSourcePlaylistName
+          ? await works.listSourceFavorites('eara')
+          : await works.listSavedFromOtherSources();
       final addIds = <String>[];
       final addRjs = <String>[];
       var alreadyPresent = 0;
@@ -620,11 +979,22 @@ class AsmrOneAccountController extends ChangeNotifier {
       if (selectedCloudPlaylistId == playlistId) {
         await refreshSelectedCloudPlaylist();
       }
-      return CloudPlaylistSyncResult(
+      final result = CloudPlaylistSyncResult(
         added: addIds.length,
         alreadyPresent: alreadyPresent,
         notFound: notFound,
       );
+      _log(
+        '云端歌单同步完成 added=${result.added} '
+        'alreadyPresent=${result.alreadyPresent} notFound=${result.notFound}',
+      );
+      return result;
+    } on Object catch (error) {
+      _log(
+        '云端歌单同步失败 errorType=${error.runtimeType}',
+        level: DeveloperLogLevel.warning,
+      );
+      rethrow;
     } finally {
       isSyncingOtherFavorites = false;
       notifyListeners();
@@ -650,9 +1020,25 @@ class AsmrOneAccountController extends ChangeNotifier {
     return null;
   }
 
+  Map<String, dynamic> _metadata(String? json) {
+    if (json == null || json.isEmpty) return const {};
+    try {
+      final decoded = jsonDecode(json);
+      return decoded is Map<String, dynamic> ? decoded : const {};
+    } on FormatException {
+      return const {};
+    }
+  }
+
+  double? _readRating(Object? value) {
+    if (value is num) return value.toDouble().clamp(0, 5).toDouble();
+    return double.tryParse(value?.toString() ?? '')?.clamp(0, 5).toDouble();
+  }
+
   Future<void> syncCatalog() async {
     final accessToken = token;
     if (accessToken == null || isSyncing) return;
+    _log('作品目录同步开始');
     isSyncing = true;
     error = null;
     importedWorks = 0;
@@ -717,7 +1103,8 @@ class AsmrOneAccountController extends ChangeNotifier {
         where: "source_key = 'asmr-one' AND status = 'failed' AND id < ?",
         whereArgs: [runId],
       );
-    } catch (_) {
+      _log('作品目录同步完成 imported=$importedWorks nextPage=$pageNumber');
+    } catch (exception) {
       await database.database.update(
         'sync_runs',
         {
@@ -729,6 +1116,11 @@ class AsmrOneAccountController extends ChangeNotifier {
         whereArgs: [runId],
       );
       error = '目录同步在第 $pageNumber 页中断，可稍后继续同步';
+      _log(
+        '作品目录同步失败 imported=$importedWorks page=$pageNumber '
+        'errorType=${exception.runtimeType}',
+        level: DeveloperLogLevel.warning,
+      );
     } finally {
       isSyncing = false;
       notifyListeners();

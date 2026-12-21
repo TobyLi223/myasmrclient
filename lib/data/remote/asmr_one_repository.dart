@@ -3,10 +3,12 @@ import 'dart:async';
 
 import 'package:http/http.dart' as http;
 
+import '../../domain/media_auth_policy.dart';
 import '../../domain/rj_number.dart';
 import '../../domain/catalog_filters.dart';
 import '../../domain/source_work.dart';
 import '../../domain/track_node.dart';
+import 'api_http_client.dart';
 
 class AsmrOneSession {
   const AsmrOneSession({required this.token, required this.user});
@@ -130,8 +132,17 @@ class AsmrOnePlaylistPage {
 }
 
 class AsmrOneRepository {
-  AsmrOneRepository({Uri? baseUri, required this.client})
-    : baseUri = baseUri ?? Uri.parse('https://api.asmr.one');
+  AsmrOneRepository({
+    Uri? baseUri,
+    required http.Client client,
+    Duration connectSendTimeout = defaultApiConnectSendTimeout,
+    Duration receiveTimeout = defaultApiReceiveTimeout,
+  }) : baseUri = baseUri ?? Uri.parse('https://api.asmr.one'),
+       client = ApiTimeoutClient(
+         client,
+         connectSendTimeout: connectSendTimeout,
+         receiveTimeout: receiveTimeout,
+       );
 
   Uri baseUri;
   final http.Client client;
@@ -160,14 +171,12 @@ class AsmrOneRepository {
     String keyword = '',
     int page = 1,
     bool subtitle = false,
-    List<String> localSubtitledWorks = const [],
   }) async {
     final response = await client.post(
       _endpoint('/api/recommender/popular'),
       headers: {..._headers(token), 'content-type': 'application/json'},
       body: jsonEncode({
         'keyword': keyword,
-        'localSubtitledWorks': localSubtitledWorks,
         'page': page < 1 ? 1 : page,
         'subtitle': subtitle ? 1 : 0,
       }),
@@ -181,14 +190,12 @@ class AsmrOneRepository {
     String keyword = '',
     int page = 1,
     bool subtitle = false,
-    List<String> localSubtitledWorks = const [],
   }) async {
     final response = await client.post(
       _endpoint('/api/recommender/recommend-for-user'),
       headers: {..._headers(token), 'content-type': 'application/json'},
       body: jsonEncode({
         'keyword': keyword,
-        'localSubtitledWorks': localSubtitledWorks,
         'page': page < 1 ? 1 : page,
         'subtitle': subtitle ? 1 : 0,
         'recommenderUuid': recommenderUuid,
@@ -201,14 +208,12 @@ class AsmrOneRepository {
     String token,
     String itemId, {
     int page = 1,
-    List<String> localSubtitledWorks = const [],
   }) async {
     final response = await client.post(
       _endpoint('/api/recommender/item-neighbors'),
       headers: {..._headers(token), 'content-type': 'application/json'},
       body: jsonEncode({
         'keyword': '',
-        'localSubtitledWorks': localSubtitledWorks,
         'page': page < 1 ? 1 : page,
         'subtitle': 0,
         'itemId': itemId,
@@ -325,6 +330,75 @@ class AsmrOneRepository {
       },
     );
     return _parsePage(await client.get(uri, headers: _headers(token)));
+  }
+
+  Future<AsmrOnePage> listReviews(
+    String token, {
+    String order = 'updated_at',
+    String sort = 'desc',
+    int page = 1,
+    String? filter,
+  }) async {
+    final query = <String, String>{
+      'order': order,
+      'sort': sort,
+      'page': '${page < 1 ? 1 : page}',
+      if (filter != null && filter.isNotEmpty) 'filter': filter,
+    };
+    final uri = _endpoint('/api/review').replace(queryParameters: query);
+    return _parsePage(await client.get(uri, headers: _headers(token)));
+  }
+
+  Future<void> saveReview(
+    String token, {
+    required int workId,
+    num? rating,
+    String? reviewText,
+    String? progress,
+  }) async {
+    final response = await client.put(
+      _endpoint('/api/review'),
+      headers: {..._headers(token), 'content-type': 'application/json'},
+      body: jsonEncode({
+        'work_id': workId,
+        'rating': rating,
+        'review_text': reviewText,
+        'progress': progress,
+      }),
+    );
+    _ensureSuccess(response);
+  }
+
+  Future<void> setReviewProgress(
+    String token, {
+    required int workId,
+    required String? progress,
+  }) async {
+    final response = await client.put(
+      _endpoint('/api/review'),
+      headers: {..._headers(token), 'content-type': 'application/json'},
+      body: jsonEncode({'work_id': workId, 'progress': progress}),
+    );
+    _ensureSuccess(response);
+  }
+
+  Future<void> deleteReview(String token, {required int workId}) async {
+    final uri = _endpoint('/api/review')
+        .replace(queryParameters: {'work_id': '$workId'});
+    _ensureSuccess(await client.delete(uri, headers: _headers(token)));
+  }
+
+  Future<int> exportReviewsToPlaylist(
+    String token, {
+    required String type,
+    required String playlistId,
+  }) async {
+    final response = await client.post(
+      _endpoint('/api/review/export-review-works-to-playlist'),
+      headers: {..._headers(token), 'content-type': 'application/json'},
+      body: jsonEncode({'type': type, 'playlistID': playlistId}),
+    );
+    return _int(_success(response)['rowCount']) ?? 0;
   }
 
   /// Returns this work's membership status in every account playlist.
@@ -906,12 +980,7 @@ class AsmrOneRepository {
   int? _int(dynamic value) =>
       value is num ? value.toInt() : int.tryParse('$value');
 
-  static const _supportedServers = {
-    'api.asmr.one',
-    'api.asmr-100.com',
-    'api.asmr-200.com',
-    'api.asmr-300.com',
-  };
+  static const _supportedServers = asmrOneApiHosts;
 }
 
 class AsmrOneHttpException implements Exception {

@@ -50,7 +50,7 @@ void main() {
     expect(metadata.valueFor(CardTagCategory.age), '全年龄');
     expect(metadata.valueFor(CardTagCategory.price), '¥500');
     expect(metadata.valueFor(CardTagCategory.downloads), '1200');
-    expect(metadata.valueFor(CardTagCategory.averageRating), '4.8');
+    expect(metadata.valueFor(CardTagCategory.averageRating), '4.85');
     expect(metadata.valueFor(CardTagCategory.reviewCount), '327');
     expect(metadata.valueFor(CardTagCategory.userRating), '4');
     expect(metadata.languageLabels, ['日语']);
@@ -88,6 +88,41 @@ void main() {
     );
   });
 
+  test('normalizes mixed language aliases and hides the current language', () {
+    final work = SourceWork(
+      sourceKey: 'asmr-one',
+      sourceId: 'mixed-languages',
+      rj: 'RJ001238',
+      title: 'Mixed language metadata',
+      metadataJson: jsonEncode({
+        'language': 'zh-CN',
+        'language_editions':
+            '日本語 / ja-JP, 简体中文; CHI_HANS | 繁體中文 / English / KO / kor',
+      }),
+    );
+
+    final metadata = WorkCardMetadata.fromSourceWork(work);
+
+    expect(metadata.languageLabels, ['日语', '繁体中文', '英语', '韩语']);
+  });
+
+  test('hides the language marker when only the current edition exists', () {
+    const work = SourceWork(
+      sourceKey: 'asmr-one',
+      sourceId: 'single-language',
+      rj: 'RJ001239',
+      title: 'Single language edition',
+      metadataJson: '{"language":"日本語","language_editions":["ja-JP","日本語"]}',
+    );
+
+    final metadata = WorkCardMetadata.fromSourceWork(work);
+
+    expect(metadata.languages, isEmpty);
+    expect(metadata.languageLabels, isEmpty);
+    expect(metadata.compactLanguageLabels, isEmpty);
+    expect(metadata.valueFor(CardTagCategory.multilingual), isNull);
+  });
+
   test('maps Kikoeru fields and distinguishes hidden zero values', () {
     const work = SourceWork(
       sourceKey: 'asmr-one',
@@ -114,7 +149,7 @@ void main() {
     expect(metadata.valueFor(CardTagCategory.releaseDate), '2026-10-02');
     expect(metadata.valueFor(CardTagCategory.subtitle), '有字幕');
     expect(metadata.languageLabels, ['日语', '繁体中文']);
-    expect(metadata.valueFor(CardTagCategory.duration), '1 分钟 30 秒');
+    expect(metadata.valueFor(CardTagCategory.duration), '2min');
   });
 
   test('omits missing Kikoeru values instead of substituting zero', () {
@@ -145,6 +180,7 @@ void main() {
           '{"circle":"Quiet Circle","cvs":["Eara Voice"],'
           '"releaseDate":"2026-12-16","allAges":false,'
           '"rating":"NSFW","request":"Requested",'
+          '"has_subtitle":true,'
           '"vas":[{"name":"Wrong source voice"}],"price":0,'
           '"dl_count":0,"rate_average_2dp":0,"review_count":0,'
           '"release":"1900-01-01","language_editions":[{"lang":"CHI_HANT"}]}',
@@ -160,6 +196,7 @@ void main() {
       'NSFW · Requested',
     );
     expect(metadata.valueFor(CardTagCategory.age), '成人向');
+    expect(metadata.valueFor(CardTagCategory.subtitle), isNull);
     expect(metadata.valueFor(CardTagCategory.price), isNull);
     expect(metadata.valueFor(CardTagCategory.downloads), isNull);
     expect(metadata.valueFor(CardTagCategory.averageRating), isNull);
@@ -233,7 +270,7 @@ void main() {
     },
   );
 
-  test('formats duration using seconds, minutes, and hours units', () {
+  test('formats duration using compact minute and hour units', () {
     SourceWork work(Duration? duration) => SourceWork(
       sourceKey: 'asmr-one',
       sourceId: '23',
@@ -245,28 +282,28 @@ void main() {
     expect(
       WorkCardMetadata.fromSourceWork(work(const Duration(seconds: 45)))
           .valueFor(CardTagCategory.duration),
-      '45 秒',
+      '1min',
     );
     expect(
       WorkCardMetadata.fromSourceWork(work(const Duration(seconds: 90)))
           .valueFor(CardTagCategory.duration),
-      '1 分钟 30 秒',
+      '2min',
     );
     expect(
       WorkCardMetadata.fromSourceWork(work(const Duration(minutes: 45)))
           .valueFor(CardTagCategory.duration),
-      '45 分钟',
+      '45min',
     );
     expect(
       WorkCardMetadata.fromSourceWork(
         work(const Duration(hours: 1, minutes: 2)),
       ).valueFor(CardTagCategory.duration),
-      '1 小时 2 分钟',
+      '1.0h',
     );
     expect(
       WorkCardMetadata.fromSourceWork(work(const Duration(seconds: 3601)))
           .valueFor(CardTagCategory.duration),
-      '1 小时 1 秒',
+      '1.0h',
     );
     expect(
       WorkCardMetadata.fromSourceWork(work(Duration.zero))
@@ -278,5 +315,44 @@ void main() {
           .valueFor(CardTagCategory.duration),
       isNull,
     );
+  });
+
+  test('keeps rating hundredths when they carry information', () {
+    const work = SourceWork(
+      sourceKey: 'asmr-one',
+      sourceId: 'rating-precision',
+      rj: 'RJ000024',
+      title: 'Rating precision',
+      metadataJson: '{"rate_average_2dp":4.76}',
+    );
+
+    expect(
+      WorkCardMetadata.fromSourceWork(work)
+          .valueFor(CardTagCategory.averageRating),
+      '4.76',
+    );
+  });
+
+  test('normalizes mixed language names and hides the current language', () {
+    const work = SourceWork(
+      sourceKey: 'asmr-one',
+      sourceId: 'mixed-languages',
+      rj: 'RJ000025',
+      title: '中文标题',
+      metadataJson: '''
+        {
+          "language":"KO",
+          "language_editions":"日本語,简体中文,繁體中文,英语,KO",
+          "other_language_editions":[
+            {"lang":"ja","title":"日本語"},
+            {"language":"韩语","title":"한국어"}
+          ]
+        }
+      ''',
+    );
+
+    final metadata = WorkCardMetadata.fromSourceWork(work);
+
+    expect(metadata.compactLanguageLabels, ['日', '简', '繁', '英']);
   });
 }

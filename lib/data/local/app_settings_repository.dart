@@ -22,9 +22,7 @@ class AppSettings {
     this.showPersonalizedRecommendations = true,
     this.showSimilarWorks = true,
     this.playbackQuality = 'quality',
-    this.playerStyle = 'new',
     this.globalFilterText = '',
-    this.subtitleBodySearchEnabled = false,
     this.sourceServer = 'api.asmr.one',
     this.preferEffectsFolder = false,
     this.preferredAudioType = 'all',
@@ -35,7 +33,6 @@ class AppSettings {
     this.cardValueColors = const {},
     this.cardMinWidth = 170,
     this.cardMinWidthLandscape = 360,
-    this.useListLayout = false,
     this.showPopularShelf = true,
     this.colorCardsByAge = false,
     this.visibleCardTags = const {
@@ -68,9 +65,7 @@ class AppSettings {
   final bool showPersonalizedRecommendations;
   final bool showSimilarWorks;
   final String playbackQuality;
-  final String playerStyle;
   final String globalFilterText;
-  final bool subtitleBodySearchEnabled;
   final String sourceServer;
   final bool preferEffectsFolder;
   final String preferredAudioType;
@@ -82,7 +77,6 @@ class AppSettings {
   final Map<String, String> cardValueColors;
   final int cardMinWidth;
   final int cardMinWidthLandscape;
-  final bool useListLayout;
   final bool showPopularShelf;
   final bool colorCardsByAge;
 }
@@ -163,16 +157,7 @@ class AppSettingsRepository {
         _playbackQualities,
         fallback: 'quality',
       ),
-      playerStyle: _parseChoice(
-        values['playerStyle'],
-        _playerStyles,
-        fallback: 'new',
-      ),
       globalFilterText: values['globalFilterText'] ?? '',
-      subtitleBodySearchEnabled: _parseBool(
-        values['subtitleBodySearchEnabled'],
-        fallback: false,
-      ),
       sourceServer: _parseChoice(
         values['sourceServer'],
         _sourceServers,
@@ -204,7 +189,6 @@ class AppSettingsRepository {
       cardMinWidthLandscape: _parseCardMinWidthLandscape(
         values['cardMinWidthLandscape'],
       ),
-      useListLayout: values['useListLayout'] == 'true',
       showPopularShelf: values['showPopularShelf'] != 'false',
       colorCardsByAge: values['colorCardsByAge'] == 'true',
     );
@@ -242,14 +226,8 @@ class AppSettingsRepository {
     'playbackQuality',
     _normalizeChoice(value, _playbackQualities, fallback: 'quality'),
   );
-  Future<void> setPlayerStyle(String value) => _set(
-    'playerStyle',
-    _normalizeChoice(value, _playerStyles, fallback: 'new'),
-  );
   Future<void> setGlobalFilterText(String value) =>
       _set('globalFilterText', value);
-  Future<void> setSubtitleBodySearchEnabled(bool value) =>
-      _set('subtitleBodySearchEnabled', '$value');
   Future<void> setSourceServer(String value) => _set(
     'sourceServer',
     _normalizeChoice(value, _sourceServers, fallback: 'api.asmr.one'),
@@ -294,7 +272,6 @@ class AppSettingsRepository {
       _set('cardMinWidth', value.clamp(100, 250).toString());
   Future<void> setCardMinWidthLandscape(int value) =>
       _set('cardMinWidthLandscape', value.clamp(150, 500).toString());
-  Future<void> setUseListLayout(bool value) => _set('useListLayout', '$value');
   Future<void> setShowPopularShelf(bool value) =>
       _set('showPopularShelf', '$value');
   Future<void> setColorCardsByAge(bool value) =>
@@ -307,7 +284,6 @@ class AppSettingsRepository {
   static const _validSkipSeconds = {5, 10, 15, 30, 45, 60};
   static const _contentLanguages = {'all', 'ja', 'zh-CN', 'zh-TW', 'en'};
   static const _playbackQualities = {'quality', 'data-saving'};
-  static const _playerStyles = {'new', 'compact'};
   static const _sourceServers = {
     'api.asmr.one',
     'api.asmr-100.com',

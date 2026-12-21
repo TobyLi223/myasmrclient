@@ -238,6 +238,7 @@ class JustAudioPlaybackService extends svc.BaseAudioHandler
     await _player.setAudioSources(
       sources,
       initialIndex: _automaticNextEnabled ? _currentIndex : 0,
+      preload: false,
     );
   }
 

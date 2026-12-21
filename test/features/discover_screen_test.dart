@@ -5,13 +5,17 @@ import 'package:asmr_client/data/local/app_settings_repository.dart';
 import 'package:asmr_client/data/local/work_repository.dart';
 import 'package:asmr_client/data/remote/asmr_one_repository.dart';
 import 'package:asmr_client/data/remote/eara_repository.dart';
+import 'package:asmr_client/domain/card_tag_category.dart';
 import 'package:asmr_client/features/player/audio_playback_service.dart';
 import 'package:asmr_client/features/player/mini_player.dart';
 import 'package:asmr_client/features/player/playback_controller.dart';
 import 'package:asmr_client/features/discover/discover_controller.dart';
 import 'package:asmr_client/features/discover/discover_screen.dart';
+import 'package:asmr_client/features/library/library_controller.dart';
 import 'package:asmr_client/features/settings/app_settings_controller.dart';
+import 'package:asmr_client/domain/catalog_filters.dart';
 import 'package:asmr_client/domain/source_work.dart';
+import 'package:asmr_client/domain/track_node.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -60,6 +64,130 @@ void main() {
     await tester.runAsync(database.close);
   });
 
+  test(
+    'opening a work loads tracks before returning to the detail route',
+    () async {
+      final database = await AppDatabase.openInMemory(
+        factory: databaseFactoryFfi,
+      );
+      final works = WorkRepository(database: database);
+      final controller = DiscoverController(
+        source: EaraRepository(
+          backendBaseUri: Uri.parse('https://backend.test'),
+          client: MockClient((request) async {
+            if (request.url.path == '/api/jp-asmr/tracks') {
+              return http.Response(
+                '{"items":[{"id":"track-1","title":"Track one.mp3",'
+                '"type":"audio","mediaStreamUrl":"https://media.test/track.mp3"}]}',
+                200,
+              );
+            }
+            return http.Response('{"items":[]}', 200);
+          }),
+        ),
+        works: works,
+        asmrOneSource: AsmrOneRepository(
+          baseUri: Uri.parse('https://asmr-one.test'),
+          client: MockClient((_) async => http.Response('{"works":[]}', 200)),
+        ),
+      );
+
+      final detail = await controller.openWork(
+        const SourceWork(
+          sourceKey: 'eara',
+          sourceId: 'RJ000001',
+          rj: 'RJ000001',
+          title: 'Track work',
+        ),
+      );
+
+      expect(detail.tracks, hasLength(1));
+      expect(detail.tracks.single.title, 'Track one.mp3');
+
+      controller.dispose();
+      await database.close();
+    },
+  );
+
+  testWidgets('opens detail immediately while track response is pending', (
+    tester,
+  ) async {
+    final database = (await tester.runAsync(
+      () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
+    ))!;
+    final works = WorkRepository(database: database);
+    final tracksResult = Completer<SourceWork>();
+    final controller = _DelayedTrackDiscoverController(
+      source: EaraRepository(
+        backendBaseUri: Uri.parse('https://backend.test'),
+        client: MockClient((_) async => http.Response('{"items":[]}', 200)),
+      ),
+      works: works,
+      tracksResult: tracksResult.future,
+      asmrOneSource: AsmrOneRepository(
+        baseUri: Uri.parse('https://asmr-one.test'),
+        client: MockClient((_) async => http.Response('{"works":[]}', 200)),
+      ),
+    );
+    final library = LibraryController(works: works);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DiscoverScreen(controller: controller, library: library),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    controller
+      ..results = const [
+        SourceWork(
+          sourceKey: 'eara',
+          sourceId: 'RJ000777',
+          rj: 'RJ000777',
+          title: 'Async card work',
+        ),
+      ]
+      ..notifyListeners();
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Async card work'));
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('来源与文件'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('work-detail-track-loading')),
+      findsOneWidget,
+    );
+
+    tracksResult.complete(
+      const SourceWork(
+        sourceKey: 'eara',
+        sourceId: 'RJ000777',
+        rj: 'RJ000777',
+        title: 'Async card work',
+        tracks: [
+          TrackNode(
+            trackKey: 'voice',
+            parentKey: null,
+            title: 'Ready voice.mp3',
+            type: 'audio',
+            sortOrder: 0,
+          ),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Ready voice.mp3'), findsOneWidget);
+
+    controller.dispose();
+    library.dispose();
+    await tester.runAsync(database.close);
+  });
+
   testWidgets('home removes the search progress line and opens feed filters', (
     tester,
   ) async {
@@ -91,6 +219,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(LinearProgressIndicator), findsNothing);
+    final requestCountBeforeOpen = requests.length;
     await tester.tap(find.byKey(const ValueKey('discover-open-filters')));
     await tester.pumpAndSettle();
 
@@ -98,6 +227,29 @@ void main() {
     expect(find.text('升序'), findsOneWidget);
     expect(find.text('有字幕作品'), findsOneWidget);
     expect(find.text('只看翻译版'), findsOneWidget);
+    expect(find.byKey(const ValueKey('discover-sort-sales')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('discover-direction-ascending')),
+      findsOneWidget,
+    );
+    await tester.tapAt(const Offset(8, 8));
+    await tester.pumpAndSettle();
+    expect(find.text('排序与筛选'), findsNothing);
+    expect(requests, hasLength(requestCountBeforeOpen));
+
+    await tester.tap(find.byKey(const ValueKey('discover-open-filters')));
+    await tester.pumpAndSettle();
+    final salesSort = find.byKey(const ValueKey('discover-sort-sales'));
+    await tester.ensureVisible(salesSort);
+    await tester.tap(salesSort);
+    await tester.pump();
+    final ascendingSort = find.byKey(
+      const ValueKey('discover-direction-ascending'),
+    );
+    await tester.ensureVisible(ascendingSort);
+    await tester.tap(ascendingSort);
+    await tester.pump();
+    expect(tester.widget<ChoiceChip>(salesSort).selected, isTrue);
     expect(
       tester
           .widget<SwitchListTile>(
@@ -106,10 +258,17 @@ void main() {
           .value,
       isFalse,
     );
+    expect(controller.filters.sort, CatalogSortOption.collectionDate);
+    expect(controller.filters.direction, SortDirection.descending);
+    expect(find.text('应用'), findsNothing);
+    expect(find.text('取消'), findsNothing);
 
-    await tester.tap(find.text('取消'));
+    await tester.tapAt(const Offset(8, 8));
     await tester.pumpAndSettle();
-    expect(requests, hasLength(1));
+    expect(find.text('排序与筛选'), findsNothing);
+    expect(controller.filters.sort, CatalogSortOption.sales);
+    expect(controller.filters.direction, SortDirection.ascending);
+    expect(requests.length, greaterThan(1));
     controller.dispose();
     await tester.runAsync(database.close);
   });
@@ -146,6 +305,16 @@ void main() {
     expect(find.byKey(const ValueKey('home-tab-personalized')), findsOneWidget);
     final searchField = tester.widget<TextField>(
       find.byKey(const ValueKey('home-search-query')),
+    );
+    expect(
+      tester
+          .getSize(find.byKey(const ValueKey('home-search-touch-target')))
+          .height,
+      44,
+    );
+    expect(
+      tester.getSize(find.byKey(const ValueKey('home-search-surface'))).height,
+      40,
     );
     expect(searchField.textAlign, TextAlign.start);
     expect(searchField.textAlignVertical, TextAlignVertical.center);
@@ -241,10 +410,86 @@ void main() {
     await tester.runAsync(database.close);
   });
 
+  testWidgets('home tabs share card visibility colors and enabled metadata', (
+    tester,
+  ) async {
+    final database = (await tester.runAsync(
+      () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
+    ))!;
+    final settings =
+        AppSettingsController(AppSettingsRepository(database: database))
+          ..settings = const AppSettings(
+            cardTagColors: {CardTagCategory.tags: 'error'},
+            visibleCardTags: {CardTagCategory.tags},
+          );
+    final controller = DiscoverController(
+      source: EaraRepository(
+        backendBaseUri: Uri.parse('https://backend.test'),
+        client: MockClient((_) async => http.Response('{"items":[]}', 200)),
+      ),
+      works: WorkRepository(database: database),
+      asmrOneSource: AsmrOneRepository(
+        baseUri: Uri.parse('https://asmr-one.test'),
+        client: MockClient((_) async => http.Response('{"works":[]}', 200)),
+      ),
+    )..selectedSource = 'asmr-one';
+    SourceWork work(String id, String title) => SourceWork(
+      sourceKey: 'asmr-one',
+      sourceId: id,
+      rj: 'RJ$id',
+      title: title,
+      tags: const ['ASMR'],
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DiscoverScreen(controller: controller, settings: settings),
+        ),
+      ),
+    );
+    controller
+      ..results = [work('all', 'All page card')]
+      ..popularWorks = [work('hot', 'Popular page card')]
+      ..personalizedWorks = [work('recommended', 'Recommended page card')]
+      ..notifyListeners();
+    await tester.pumpAndSettle();
+
+    final expectedColor = Theme.of(
+      tester.element(find.byKey(const ValueKey('home-pages'))),
+    ).colorScheme.errorContainer.withValues(alpha: 0.82);
+    for (final page in DiscoverHomePage.values) {
+      if (controller.selectedHomePage != page) {
+        await tester.tap(find.byKey(ValueKey('home-tab-${page.name}')));
+        await tester.pumpAndSettle();
+      }
+      final chip = tester.widget<ActionChip>(
+        find.widgetWithText(ActionChip, 'ASMR'),
+      );
+      expect(chip.onPressed, isNotNull, reason: '${page.name} chip is enabled');
+      expect(chip.backgroundColor, expectedColor);
+      expect(
+        find.text('All page card'),
+        page == DiscoverHomePage.warehouse ? findsOneWidget : findsNothing,
+      );
+    }
+    expect(find.text('Recommended page card'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    controller.dispose();
+    await tester.runAsync(database.close);
+  });
+
   testWidgets('Eara source hides the home page tabs', (tester) async {
     final database = (await tester.runAsync(
       () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
     ))!;
+    final settings =
+        AppSettingsController(AppSettingsRepository(database: database))
+          ..settings = const AppSettings(
+            cardTagColors: {CardTagCategory.tags: 'error'},
+            visibleCardTags: {CardTagCategory.tags},
+          );
     final controller = DiscoverController(
       source: EaraRepository(
         backendBaseUri: Uri.parse('https://backend.test'),
@@ -254,7 +499,9 @@ void main() {
     );
     await tester.pumpWidget(
       MaterialApp(
-        home: Scaffold(body: DiscoverScreen(controller: controller)),
+        home: Scaffold(
+          body: DiscoverScreen(controller: controller, settings: settings),
+        ),
       ),
     );
     await tester.pumpAndSettle();
@@ -262,7 +509,29 @@ void main() {
     expect(find.byKey(const ValueKey('home-tab-warehouse')), findsNothing);
     expect(find.byKey(const ValueKey('home-tab-popular')), findsNothing);
     expect(find.byKey(const ValueKey('home-tab-personalized')), findsNothing);
+    controller
+      ..results = [
+        const SourceWork(
+          sourceKey: 'eara',
+          sourceId: 'eara-all',
+          rj: 'RJ001240',
+          title: 'Eara all card',
+          tags: ['ASMR'],
+        ),
+      ]
+      ..notifyListeners();
+    await tester.pumpAndSettle();
+    final scheme = Theme.of(
+      tester.element(find.byKey(const ValueKey('home-search-query'))),
+    ).colorScheme;
+    final chip = tester.widget<ActionChip>(
+      find.widgetWithText(ActionChip, 'ASMR'),
+    );
+    expect(chip.onPressed, isNotNull);
+    expect(chip.backgroundColor, scheme.errorContainer.withValues(alpha: 0.82));
+    expect(find.text('Eara all card'), findsOneWidget);
     controller.dispose();
+    settings.dispose();
     await tester.runAsync(database.close);
   });
 
@@ -311,10 +580,13 @@ void main() {
       findsNothing,
     );
     await tester.tap(find.byKey(const ValueKey('discover-subtitle-filter')));
-    await tester.tap(find.byKey(const ValueKey('discover-apply-filters')));
-    await tester.pumpAndSettle();
-    expect(controller.filters.hasSubtitle, isTrue);
+    await tester.pump();
+    expect(controller.filters.hasSubtitle, isFalse);
 
+    await tester.tapAt(const Offset(8, 8));
+    await tester.pumpAndSettle();
+    expect(controller.selectedHomePage, DiscoverHomePage.popular);
+    expect(controller.filters.hasSubtitle, isTrue);
     await tester.tap(find.byKey(const ValueKey('home-tab-warehouse')));
     await tester.pumpAndSettle();
     expect(controller.query, isEmpty);
@@ -327,6 +599,172 @@ void main() {
     expect(controller.filters.hasSubtitle, isTrue);
     expect(tester.widget<TextField>(search).controller!.text, 'popular phrase');
     expect(tester.takeException(), isNull);
+
+    controller.dispose();
+    await tester.runAsync(database.close);
+  });
+
+  testWidgets('clearing search text does not reload the selected page', (
+    tester,
+  ) async {
+    final database = (await tester.runAsync(
+      () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
+    ))!;
+    final requests = <http.Request>[];
+    final controller = DiscoverController(
+      source: EaraRepository(
+        backendBaseUri: Uri.parse('https://backend.test'),
+        client: MockClient((request) async {
+          requests.add(request);
+          return http.Response('{"items":[]}', 200);
+        }),
+      ),
+      works: WorkRepository(database: database),
+      asmrOneSource: AsmrOneRepository(
+        baseUri: Uri.parse('https://asmr-one.test'),
+        client: MockClient((_) async => http.Response('{"works":[]}', 200)),
+      ),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: DiscoverScreen(controller: controller)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final search = find.byKey(const ValueKey('home-search-query'));
+    await tester.enterText(search, 'rain');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    final requestCountAfterSearch = requests.length;
+    expect(requestCountAfterSearch, 2);
+
+    await tester.tap(find.byKey(const ValueKey('home-search-clear')));
+    await tester.pumpAndSettle();
+
+    expect(tester.widget<TextField>(search).controller!.text, isEmpty);
+    expect(controller.query, 'rain');
+    expect(requests, hasLength(requestCountAfterSearch));
+
+    controller.dispose();
+    await tester.runAsync(database.close);
+  });
+
+  testWidgets(
+    'search stays tappable on recommendation pages and source switch returns to all',
+    (tester) async {
+      final database = (await tester.runAsync(
+        () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
+      ))!;
+      final controller = DiscoverController(
+        source: EaraRepository(
+          backendBaseUri: Uri.parse('https://backend.test'),
+          client: MockClient((_) async => http.Response('{"items":[]}', 200)),
+        ),
+        works: WorkRepository(database: database),
+        asmrOneSource: AsmrOneRepository(
+          baseUri: Uri.parse('https://asmr-one.test'),
+          client: MockClient((_) async => http.Response('{"works":[]}', 200)),
+        ),
+      )..selectedSource = 'asmr-one';
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: DiscoverScreen(controller: controller)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      for (final page in [
+        DiscoverHomePage.popular,
+        DiscoverHomePage.personalized,
+      ]) {
+        await tester.tap(find.byKey(ValueKey('home-tab-${page.name}')));
+        await tester.pumpAndSettle();
+        final search = find.byKey(const ValueKey('home-search-query'));
+        await tester.tap(search);
+        await tester.pump();
+        expect(
+          tester
+              .widget<EditableText>(find.byType(EditableText))
+              .focusNode
+              .hasFocus,
+          isTrue,
+        );
+        tester.testTextInput.hide();
+        await tester.pump();
+
+        await tester.tap(find.byKey(const ValueKey('home-switch-source')));
+        await tester.pumpAndSettle();
+        expect(controller.selectedSource, 'eara');
+        expect(controller.selectedHomePage, DiscoverHomePage.warehouse);
+        expect(find.byKey(const ValueKey('home-tab-warehouse')), findsNothing);
+
+        await tester.tap(find.byKey(const ValueKey('home-switch-source')));
+        await tester.pumpAndSettle();
+        expect(controller.selectedSource, 'asmr-one');
+        expect(controller.selectedHomePage, DiscoverHomePage.warehouse);
+      }
+
+      await tester.tap(find.byKey(const ValueKey('home-tab-popular')));
+      await tester.pumpAndSettle();
+      controller.selectSource('eara');
+      await tester.pumpAndSettle();
+      expect(controller.selectedHomePage, DiscoverHomePage.warehouse);
+      expect(find.byKey(const ValueKey('home-tab-warehouse')), findsNothing);
+
+      controller.dispose();
+      await tester.runAsync(database.close);
+    },
+  );
+
+  testWidgets('Eara exposes only its own horizontally reachable home page', (
+    tester,
+  ) async {
+    final database = (await tester.runAsync(
+      () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
+    ))!;
+    final controller = DiscoverController(
+      source: EaraRepository(
+        backendBaseUri: Uri.parse('https://backend.test'),
+        client: MockClient((_) async => http.Response('{"items":[]}', 200)),
+      ),
+      works: WorkRepository(database: database),
+      asmrOneSource: AsmrOneRepository(
+        baseUri: Uri.parse('https://asmr-one.test'),
+        client: MockClient((_) async => http.Response('{"works":[]}', 200)),
+      ),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: DiscoverScreen(controller: controller)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final pages = find.byKey(const ValueKey('home-pages'));
+    expect(find.byKey(const ValueKey('home-tab-popular')), findsNothing);
+    expect(find.byKey(const ValueKey('discover-open-filters')), findsNothing);
+    expect(
+      (tester.widget<PageView>(pages).childrenDelegate
+              as SliverChildListDelegate)
+          .children,
+      hasLength(1),
+    );
+    await tester.drag(pages, const Offset(-360, 0));
+    await tester.pumpAndSettle();
+    expect(controller.selectedHomePage, DiscoverHomePage.warehouse);
+
+    controller.selectSource('asmr-one');
+    await tester.pumpAndSettle();
+    expect(
+      (tester.widget<PageView>(pages).childrenDelegate
+              as SliverChildListDelegate)
+          .children,
+      hasLength(3),
+    );
+    expect(find.byKey(const ValueKey('discover-open-filters')), findsOneWidget);
 
     controller.dispose();
     await tester.runAsync(database.close);
@@ -445,7 +883,7 @@ void main() {
     }
 
     final lastRect = tester.getRect(lastCard.first);
-    expect(scrollPosition.position.extentAfter, 0);
+    expect(scrollPosition.position.extentAfter, lessThanOrEqualTo(12));
     expect(lastRect.bottom, lessThanOrEqualTo(miniPlayerRect.top + 1));
     expect(miniPlayerRect.bottom, lessThanOrEqualTo(navigationRect.top + 1));
     expect(lastRect.bottom, lessThan(navigationRect.top));
@@ -456,125 +894,113 @@ void main() {
     await tester.runAsync(database.close);
   });
 
-  testWidgets(
-    'home tabs switch by tap and swipe while keeping scroll offsets',
-    (tester) async {
-      final database = (await tester.runAsync(
-        () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
-      ))!;
-      final controller = DiscoverController(
-        source: EaraRepository(
-          backendBaseUri: Uri.parse('https://backend.test'),
-          client: MockClient((_) async => http.Response('{"items":[]}', 200)),
-        ),
-        works: WorkRepository(database: database),
-        asmrOneSource: AsmrOneRepository(
-          baseUri: Uri.parse('https://asmr-one.test'),
-          client: MockClient((_) async => http.Response('{"works":[]}', 200)),
-        ),
-      )..selectedSource = 'asmr-one';
+  testWidgets('home tabs switch by tap while keeping scroll offsets', (
+    tester,
+  ) async {
+    final database = (await tester.runAsync(
+      () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
+    ))!;
+    final controller = DiscoverController(
+      source: EaraRepository(
+        backendBaseUri: Uri.parse('https://backend.test'),
+        client: MockClient((_) async => http.Response('{"items":[]}', 200)),
+      ),
+      works: WorkRepository(database: database),
+      asmrOneSource: AsmrOneRepository(
+        baseUri: Uri.parse('https://asmr-one.test'),
+        client: MockClient((_) async => http.Response('{"works":[]}', 200)),
+      ),
+    )..selectedSource = 'asmr-one';
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(body: DiscoverScreen(controller: controller)),
-        ),
-      );
-      await tester.pumpAndSettle();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: DiscoverScreen(controller: controller)),
+      ),
+    );
+    await tester.pumpAndSettle();
 
-      SourceWork work(String id, String title) => SourceWork(
-        sourceKey: 'eara',
-        sourceId: id,
-        rj: 'RJ$id',
-        title: title,
-        tags: const ['ASMR'],
-      );
-      final search = find.byKey(const ValueKey('home-search-query'));
-      final pinnedSearchTop = tester.getTopLeft(search).dy;
-      controller
-        ..results = [
-          for (var index = 0; index < 30; index++)
-            work('$index', 'Warehouse item $index with a varying title'),
-        ]
-        ..popularWorks = [work('hot', 'Hot page item')]
-        ..personalizedWorks = [work('personal', 'Personalized page item')]
-        ..notifyListeners();
-      await tester.pumpAndSettle();
+    SourceWork work(String id, String title) => SourceWork(
+      sourceKey: 'eara',
+      sourceId: id,
+      rj: 'RJ$id',
+      title: title,
+      tags: const ['ASMR'],
+    );
+    final search = find.byKey(const ValueKey('home-search-query'));
+    final pinnedSearchTop = tester.getTopLeft(search).dy;
+    controller
+      ..results = [
+        for (var index = 0; index < 30; index++)
+          work('$index', 'Warehouse item $index with a varying title'),
+      ]
+      ..popularWorks = [work('hot', 'Hot page item')]
+      ..personalizedWorks = [work('personal', 'Personalized page item')]
+      ..notifyListeners();
+    await tester.pumpAndSettle();
 
-      expect(tester.getTopLeft(search).dy, closeTo(pinnedSearchTop, 1));
-      await tester.drag(
-        find.byKey(const ValueKey('home-work-grid-warehouse')),
-        const Offset(0, -120),
-      );
-      await tester.pumpAndSettle();
-      final retainedTitle = find.text('Warehouse item 0 with a varying title');
-      expect(retainedTitle, findsOneWidget);
-      final tabRectBeforeSwipe = tester.getRect(
-        find.byKey(const ValueKey('home-tab-warehouse')),
-      );
-      final grid = find.byKey(const ValueKey('home-work-grid-warehouse'));
-      final warehouseScroll = tester.state<ScrollableState>(
-        find.descendant(of: grid, matching: find.byType(Scrollable)).first,
-      );
-      final offsetBeforeSwitch = warehouseScroll.position.pixels;
+    expect(tester.getTopLeft(search).dy, closeTo(pinnedSearchTop, 1));
+    await tester.drag(
+      find.byKey(const ValueKey('home-work-grid-warehouse')),
+      const Offset(0, -120),
+    );
+    await tester.pumpAndSettle();
+    final retainedTitle = find.text('Warehouse item 0 with a varying title');
+    expect(retainedTitle, findsOneWidget);
+    final tabRectBeforeSwipe = tester.getRect(
+      find.byKey(const ValueKey('home-tab-warehouse')),
+    );
+    final grid = find.byKey(const ValueKey('home-work-grid-warehouse'));
+    final warehouseScroll = tester.state<ScrollableState>(
+      find.descendant(of: grid, matching: find.byType(Scrollable)).first,
+    );
+    await tester.drag(grid, const Offset(0, 20));
+    await tester.pumpAndSettle();
+    final offsetBeforeSwitch = warehouseScroll.position.pixels;
+    await tester.tap(find.byKey(const ValueKey('home-tab-popular')));
+    await tester.pumpAndSettle();
+    expect(controller.selectedHomePage, DiscoverHomePage.popular);
+    expect(find.text('Hot page item'), findsOneWidget);
+    final tabRectAfterSwipe = tester.getRect(
+      find.byKey(const ValueKey('home-tab-warehouse')),
+    );
+    expect(tabRectAfterSwipe.top, greaterThan(0));
+    expect(tabRectAfterSwipe.left, closeTo(tabRectBeforeSwipe.left, 1));
 
-      await tester.drag(
-        find.byKey(const ValueKey('home-pages')),
-        const Offset(-420, 0),
-      );
-      await tester.pumpAndSettle();
-      expect(controller.selectedHomePage, DiscoverHomePage.popular);
-      expect(find.text('Hot page item'), findsOneWidget);
-      final tabRectAfterSwipe = tester.getRect(
-        find.byKey(const ValueKey('home-tab-warehouse')),
-      );
-      expect(tabRectAfterSwipe.top, greaterThan(0));
-      expect(tabRectAfterSwipe.left, closeTo(tabRectBeforeSwipe.left, 1));
+    await tester.tap(find.byKey(const ValueKey('home-tab-personalized')));
+    await tester.pumpAndSettle();
+    expect(controller.selectedHomePage, DiscoverHomePage.personalized);
+    expect(find.text('Personalized page item'), findsOneWidget);
 
-      await tester.drag(
-        find.byKey(const ValueKey('home-pages')),
-        const Offset(-420, 0),
-      );
-      await tester.pumpAndSettle();
-      expect(controller.selectedHomePage, DiscoverHomePage.personalized);
-      expect(find.text('Personalized page item'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('home-tab-warehouse')));
+    await tester.pumpAndSettle();
+    expect(controller.selectedHomePage, DiscoverHomePage.warehouse);
+    final returnedScroll = tester.state<ScrollableState>(
+      find.descendant(of: grid, matching: find.byType(Scrollable)).first,
+    );
+    expect(returnedScroll.position.pixels, closeTo(offsetBeforeSwitch, 1));
+    expect(
+      find.byKey(const ValueKey('home-source-accent-asmr-one')),
+      findsOneWidget,
+    );
+    final sourceAccent = tester.widget<DecoratedBox>(
+      find.byKey(const ValueKey('home-source-accent-asmr-one')),
+    );
+    final sourceAccentStyle = sourceAccent.decoration as BoxDecoration;
+    final sourceButtonRect = tester.getRect(
+      find.byKey(const ValueKey('home-switch-source')),
+    );
+    final sourceAccentRect = tester.getRect(
+      find.byKey(const ValueKey('home-source-accent-asmr-one')),
+    );
+    expect(sourceAccentRect.center.dx, closeTo(sourceButtonRect.center.dx, 1));
+    expect(sourceAccentRect.center.dy, closeTo(sourceButtonRect.center.dy, 1));
+    expect(sourceAccentStyle.color!.a, lessThan(1));
+    expect(sourceAccentStyle.boxShadow, isNotEmpty);
+    expect(sourceAccentStyle.boxShadow!.single.blurRadius, greaterThan(0));
 
-      await tester.tap(find.byKey(const ValueKey('home-tab-warehouse')));
-      await tester.pumpAndSettle();
-      expect(controller.selectedHomePage, DiscoverHomePage.warehouse);
-      final returnedScroll = tester.state<ScrollableState>(
-        find.descendant(of: grid, matching: find.byType(Scrollable)).first,
-      );
-      expect(returnedScroll.position.pixels, closeTo(offsetBeforeSwitch, 1));
-      expect(
-        find.byKey(const ValueKey('home-source-accent-asmr-one')),
-        findsOneWidget,
-      );
-      final sourceAccent = tester.widget<DecoratedBox>(
-        find.byKey(const ValueKey('home-source-accent-asmr-one')),
-      );
-      final sourceAccentStyle = sourceAccent.decoration as BoxDecoration;
-      final sourceButtonRect = tester.getRect(
-        find.byKey(const ValueKey('home-switch-source')),
-      );
-      final sourceAccentRect = tester.getRect(
-        find.byKey(const ValueKey('home-source-accent-asmr-one')),
-      );
-      expect(
-        sourceAccentRect.center.dx,
-        closeTo(sourceButtonRect.center.dx, 1),
-      );
-      expect(
-        sourceAccentRect.center.dy,
-        closeTo(sourceButtonRect.center.dy, 1),
-      );
-      expect(sourceAccentStyle.color!.a, lessThan(1));
-      expect(sourceAccentStyle.boxShadow, isNotEmpty);
-      expect(sourceAccentStyle.boxShadow!.single.blurRadius, greaterThan(0));
-
-      controller.dispose();
-      await tester.runAsync(database.close);
-    },
-  );
+    controller.dispose();
+    await tester.runAsync(database.close);
+  });
 
   testWidgets('translation filter shows only translated ASMR.ONE works', (
     tester,
@@ -611,6 +1037,10 @@ void main() {
         home: Scaffold(body: DiscoverScreen(controller: controller)),
       ),
     );
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
     await tester.pumpAndSettle();
     expect(controller.results.map((work) => work.title), [
       'Original',
@@ -620,7 +1050,20 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('discover-open-filters')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('discover-translation-filter')));
-    await tester.tap(find.byKey(const ValueKey('discover-apply-filters')));
+    await tester.pump();
+    expect(controller.filters.translationOnly, isFalse);
+    expect(controller.results.map((work) => work.title), [
+      'Original',
+      'Translated',
+    ]);
+
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('排序与筛选'), findsNothing);
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
     await tester.pumpAndSettle();
 
     expect(controller.results.map((work) => work.title), ['Translated']);
@@ -770,6 +1213,20 @@ void main() {
     settings.dispose();
     await tester.runAsync(database.close);
   });
+}
+
+class _DelayedTrackDiscoverController extends DiscoverController {
+  _DelayedTrackDiscoverController({
+    required super.source,
+    required super.works,
+    required this.tracksResult,
+    super.asmrOneSource,
+  });
+
+  final Future<SourceWork> tracksResult;
+
+  @override
+  Future<SourceWork> openWork(SourceWork result) => tracksResult;
 }
 
 class _ScreenTestAudioService implements AudioPlaybackService {

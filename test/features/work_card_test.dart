@@ -3,6 +3,7 @@ import 'package:asmr_client/data/local/app_database.dart';
 import 'package:asmr_client/data/local/work_repository.dart';
 import 'package:asmr_client/data/remote/asmr_one_repository.dart';
 import 'package:asmr_client/domain/source_work.dart';
+import 'package:asmr_client/domain/track_node.dart';
 import 'package:asmr_client/domain/card_tag_category.dart';
 import 'package:asmr_client/features/account/asmr_one_account_controller.dart';
 import 'package:asmr_client/features/discover/work_card.dart';
@@ -85,7 +86,7 @@ void main() {
     expect(find.text('ASMR.ONE'), findsNothing);
     expect(find.byKey(const ValueKey('asmr-one-source-dot')), findsOneWidget);
     expect(
-      tester.getSize(find.byType(ActionChip).first).height,
+      tester.getSize(find.byType(Chip).first).height,
       lessThanOrEqualTo(36),
     );
   });
@@ -136,6 +137,53 @@ void main() {
     expect(decoration.boxShadow, isNotEmpty);
     expect(find.ancestor(of: dot, matching: find.byType(Wrap)), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Eara source dot sits on the lower-left cover edge', (
+    tester,
+  ) async {
+    const work = SourceWork(
+      sourceKey: 'eara',
+      sourceId: 'eara-dot',
+      rj: 'RJ000019',
+      title: 'Eara cover marker',
+      metadataJson: '{"has_subtitle":true}',
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: SizedBox(
+              width: 200,
+              child: WorkCard(
+                work: work,
+                onTap: () {},
+                homeFeedStyle: true,
+                expandContent: true,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final cover = tester.getRect(
+      find.byKey(const ValueKey('cover-eara-eara-dot')),
+    );
+    final dot = find.byKey(const ValueKey('eara-source-dot'));
+    expect(tester.getRect(dot).center.dx, closeTo(cover.left + 3.5, 1));
+    expect(tester.getRect(dot).bottom, closeTo(cover.bottom - 1, 1));
+    expect(
+      tester
+          .widget<Semantics>(
+            find.ancestor(of: dot, matching: find.byType(Semantics)).first,
+          )
+          .properties
+          .label,
+      'Eara',
+    );
+    expect(find.byKey(const ValueKey('work-card-subtitle-cc')), findsNothing);
   });
 
   testWidgets('Eara circle metadata is visible as a card chip', (tester) async {
@@ -239,7 +287,7 @@ void main() {
         Colors.black.withValues(alpha: 0.48),
       );
 
-      expect(find.text('1 分钟 30 秒'), findsOneWidget);
+      expect(find.text('2min'), findsOneWidget);
       expect(
         find.ancestor(of: find.text('1 分钟 30 秒'), matching: find.byType(Stack)),
         findsNothing,
@@ -291,6 +339,82 @@ void main() {
     },
   );
 
+  testWidgets('Eara cards show total duration from their audio tracks', (
+    tester,
+  ) async {
+    const work = SourceWork(
+      sourceKey: 'eara',
+      sourceId: 'eara-duration',
+      rj: 'RJ000003',
+      title: 'Eara duration',
+      tracks: [
+        TrackNode(
+          trackKey: 'track-1',
+          parentKey: null,
+          title: 'Track 1',
+          type: 'audio',
+          duration: Duration(minutes: 1, seconds: 20),
+          streamUrl: 'https://cdn.test/track-1.mp3',
+          sortOrder: 0,
+        ),
+        TrackNode(
+          trackKey: 'track-2',
+          parentKey: null,
+          title: 'Track 2',
+          type: 'audio',
+          duration: Duration(seconds: 40),
+          streamUrl: 'https://cdn.test/track-2.mp3',
+          sortOrder: 1,
+        ),
+      ],
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 220,
+            child: WorkCard(work: work, onTap: () {}, homeFeedStyle: true),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('2min'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('work-card-duration-overlay')),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets(
+    'Eara cards show the duration badge when duration comes from work metadata',
+    (tester) async {
+      const work = SourceWork(
+        sourceKey: 'eara',
+        sourceId: 'eara-work-duration',
+        rj: 'RJ000004',
+        title: 'Eara work duration',
+        duration: Duration(hours: 1, minutes: 30),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 220,
+              child: WorkCard(work: work, onTap: () {}, homeFeedStyle: true),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('1.5h'), findsOneWidget);
+    },
+  );
+
   testWidgets('special tag value can override its category color', (
     tester,
   ) async {
@@ -320,9 +444,7 @@ void main() {
       ),
     );
 
-    final chip = tester.widget<ActionChip>(
-      find.widgetWithText(ActionChip, 'ASMR'),
-    );
+    final chip = tester.widget<Chip>(find.widgetWithText(Chip, 'ASMR'));
     expect(chip.backgroundColor, scheme.errorContainer.withValues(alpha: 0.82));
   });
 
@@ -398,6 +520,37 @@ void main() {
     await tester.pump();
     expect(openCount, 1);
   });
+
+  testWidgets(
+    'compact language chip hides current edition and uses tight labels',
+    (tester) async {
+      const work = SourceWork(
+        sourceKey: 'asmr-one',
+        sourceId: 'compact-languages',
+        rj: 'RJ000024',
+        title: 'Language editions',
+        metadataJson:
+            '{"language":"zh-CN","language_editions":'
+            '["ja","日本語","zh-Hans","zh-TW","en","KO","kor"]}',
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 180,
+              child: WorkCard(work: work, onTap: () {}),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final languageChip = find.byKey(const ValueKey('language-expander'));
+      expect(find.text('日繁英韩'), findsOneWidget);
+      expect(tester.getSize(languageChip).width, lessThan(76));
+      expect(find.textContaining(' · '), findsNothing);
+    },
+  );
 
   testWidgets('catalog cards wrap all tags and grow with their content', (
     tester,
@@ -491,23 +644,243 @@ void main() {
   );
 
   test(
-    'price and rating color mappings remain ordered around the library center',
+    'price gradient follows blue red muted violet without green detours',
     () {
       final scheme = ColorScheme.fromSeed(seedColor: const Color(0xFF526B62));
-      expect(
-        priceTagColor(100, scheme).computeLuminance(),
-        isNot(priceTagColor(1900, scheme).computeLuminance()),
-      );
-      expect(priceTagColor(1900, scheme), isNot(priceTagColor(0, scheme)));
-      final low = ratingTagColor(3.5, scheme);
-      final common = ratingTagColor(4.75, scheme);
-      final high = ratingTagColor(5, scheme);
-      expect(common, isNot(low));
-      expect(high, isNot(common));
-      expect(ratingStarColor(3.5), isNot(ratingStarColor(4.75)));
-      expect(ratingStarColor(4.75), isNot(ratingStarColor(5)));
+      final zero = priceTagColor(0, scheme);
+      final low = priceTagColor(165, scheme);
+      final middle = priceTagColor(950, scheme);
+      final high = priceTagColor(1900, scheme);
+
+      expect(zero, const Color(0xFF5C81B0));
+      expect(low.b, greaterThan(low.r));
+      expect(low.b, greaterThan(low.g));
+      expect(middle.r, greaterThan(middle.g));
+      expect(middle.r, greaterThan(middle.b));
+      expect(high.b, greaterThan(high.r));
+      expect(high.r, greaterThan(high.g));
+      expect(middle.r - middle.g, lessThan(55));
+      expect(middle.r - middle.b, lessThan(55));
+
+      double contrast(Color first, Color second) {
+        final lighter = first.computeLuminance() > second.computeLuminance()
+            ? first.computeLuminance()
+            : second.computeLuminance();
+        final darker = first.computeLuminance() > second.computeLuminance()
+            ? second.computeLuminance()
+            : first.computeLuminance();
+        return (lighter + 0.05) / (darker + 0.05);
+      }
+
+      for (final price in [0, 165, 950, 1900]) {
+        expect(
+          contrast(
+            priceTagTextColor(price, scheme),
+            priceTagColor(price, scheme),
+          ),
+          greaterThanOrEqualTo(4.5),
+          reason: '¥$price text remains readable',
+        );
+      }
+      expect(ratingTagColor(4.75, scheme), isNot(ratingTagColor(3.5, scheme)));
     },
   );
+
+  test('zero and five-star markers stay distinct and visible on blue', () {
+    const blue = Color(0xFF2196F3);
+    final zero = ratingStarColor(0);
+    final five = ratingStarColor(5);
+
+    double contrast(Color first, Color second) {
+      final lighter = first.computeLuminance() > second.computeLuminance()
+          ? first.computeLuminance()
+          : second.computeLuminance();
+      final darker = first.computeLuminance() > second.computeLuminance()
+          ? second.computeLuminance()
+          : first.computeLuminance();
+      return (lighter + 0.05) / (darker + 0.05);
+    }
+
+    expect(zero, isNot(five));
+    expect(zero, isNot(Colors.white));
+    expect(zero.a, lessThan(1));
+    expect(zero.b, greaterThan(zero.r));
+    expect(five.r, greaterThan(five.b));
+    expect(contrast(zero, blue), greaterThanOrEqualTo(2));
+    expect(contrast(five, blue), greaterThanOrEqualTo(1.7));
+  });
+
+  testWidgets('long metadata labels truncate inside their chip bounds', (
+    tester,
+  ) async {
+    const longCircle = '极其漫长且没有分隔符的社团名称必须在胶囊内部安全省略不能顶破任何边界';
+    const work = SourceWork(
+      sourceKey: 'asmr-one',
+      sourceId: 'long-circle',
+      rj: 'RJ000025',
+      title: 'Long metadata',
+      metadataJson: '{"circle":"$longCircle"}',
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 180,
+            child: WorkCard(
+              work: work,
+              onTap: () {},
+              onTagTap: (_) {},
+              homeFeedStyle: true,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final label = tester.widget<Text>(find.text(longCircle));
+    final chip = find.widgetWithText(ActionChip, longCircle);
+    final chipRect = tester.getRect(chip);
+    final labelRect = tester.getRect(find.text(longCircle));
+    expect(label.maxLines, 1);
+    expect(label.overflow, TextOverflow.ellipsis);
+    expect(labelRect.left, greaterThanOrEqualTo(chipRect.left));
+    expect(labelRect.right, lessThanOrEqualTo(chipRect.right));
+  });
+
+  testWidgets('rating capsule stays content-sized beside sales metadata', (
+    tester,
+  ) async {
+    const work = SourceWork(
+      sourceKey: 'asmr-one',
+      sourceId: 'compact-rating',
+      rj: 'RJ000026',
+      title: 'Compact rating',
+      metadataJson: '{"rate_average_2dp":4.76,"dl_count":1200}',
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 180,
+            child: WorkCard(work: work, onTap: () {}),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      tester
+          .getSize(find.byKey(const ValueKey('work-card-average-rating')))
+          .width,
+      lessThan(70),
+    );
+    expect(find.text('1200'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('price text uses a readable foreground over its gradient', (
+    tester,
+  ) async {
+    const work = SourceWork(
+      sourceKey: 'asmr-one',
+      sourceId: 'price-contrast',
+      rj: 'RJ000027',
+      title: 'Price contrast',
+      metadataJson: '{"price":950}',
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 180,
+            child: WorkCard(work: work, onTap: () {}, onTagTap: (_) {}),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final price = tester.widget<Text>(find.text('¥950'));
+    final foreground = price.style?.color;
+    final background = priceTagColor(
+      950,
+      Theme.of(tester.element(find.text('¥950'))).colorScheme,
+    );
+    final lighter =
+        foreground!.computeLuminance() > background.computeLuminance()
+        ? foreground.computeLuminance()
+        : background.computeLuminance();
+    final darker = foreground.computeLuminance() > background.computeLuminance()
+        ? background.computeLuminance()
+        : foreground.computeLuminance();
+    expect((lighter + 0.05) / (darker + 0.05), greaterThanOrEqualTo(4.5));
+  });
+
+  testWidgets('price custom value color takes precedence over the gradient', (
+    tester,
+  ) async {
+    const work = SourceWork(
+      sourceKey: 'asmr-one',
+      sourceId: 'price-custom-color',
+      rj: 'RJ000029',
+      title: 'Custom price color',
+      metadataJson: '{"price":500}',
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 180,
+            child: WorkCard(
+              work: work,
+              onTap: () {},
+              onTagTap: (_) {},
+              categoryColorKeys: const {CardTagCategory.price: 'error'},
+              valueColorKeys: const {'¥500': 'primary'},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final scheme = Theme.of(tester.element(find.text('¥500'))).colorScheme;
+    final chip = tester.widget<ActionChip>(
+      find.widgetWithText(ActionChip, '¥500'),
+    );
+    expect(
+      chip.backgroundColor,
+      scheme.primaryContainer.withValues(alpha: 0.82),
+    );
+  });
+
+  testWidgets('non-interactive metadata chips keep enabled visual contrast', (
+    tester,
+  ) async {
+    const work = SourceWork(
+      sourceKey: 'eara',
+      sourceId: 'static-chip',
+      rj: 'RJ000028',
+      title: 'Static metadata',
+      metadataJson: '{"circle":"Quiet Circle"}',
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 180,
+            child: WorkCard(work: work, onTap: () {}),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.widgetWithText(Chip, 'Quiet Circle'), findsOneWidget);
+    expect(find.widgetWithText(ActionChip, 'Quiet Circle'), findsNothing);
+  });
 
   testWidgets('rating chip stays blue while only its star changes color', (
     tester,
@@ -531,15 +904,21 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    final chip = tester.widget<Chip>(find.byType(Chip).first);
-    expect(chip.backgroundColor!.b, greaterThan(chip.backgroundColor!.r));
-    expect(chip.avatar, isA<Icon>());
-    final star = chip.avatar! as Icon;
+    final rating = find.byKey(const ValueKey('work-card-average-rating'));
+    final chip = tester.widget<Chip>(rating);
+    expect(chip.padding, const EdgeInsets.symmetric(horizontal: 4));
+    expect(
+      chip.backgroundColor,
+      const Color(0xFF2196F3).withValues(alpha: 0.84),
+    );
+    final star = tester.widget<Icon>(
+      find.descendant(of: rating, matching: find.byType(Icon)),
+    );
     expect(star.color, ratingStarColor(4.76));
-    expect(star.color, isNot(const Color(0xFF2196F3)));
-    expect(star.size, greaterThan(13));
-    final score = tester.widget<Text>(find.text('4.8'));
+    expect(star.size, 15);
+    final score = tester.widget<Text>(find.text('4.76'));
     expect(score.style?.color, Colors.white);
+    expect(score.style?.fontSize, 10.5);
   });
 
   testWidgets('home waterfall cards keep natural independent heights', (
@@ -604,11 +983,14 @@ void main() {
     expect(title.maxLines, isNull);
     expect(find.text('tag eight'), findsOneWidget);
     expect(
-      find.ancestor(of: find.text('45 分钟'), matching: find.byType(Stack)),
-      findsNothing,
+      find.descendant(
+        of: find.byKey(const ValueKey('work-card-duration-overlay')),
+        matching: find.text('45min'),
+      ),
+      findsOneWidget,
     );
     expect(
-      tester.widget<Text>(find.text('45 分钟')).style?.fontSize,
+      tester.widget<Text>(find.text('45min')).style?.fontSize,
       closeTo(10, 0.01),
     );
     expect(tester.takeException(), isNull);

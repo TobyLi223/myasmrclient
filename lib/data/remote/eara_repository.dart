@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
+import 'api_http_client.dart';
 import '../../domain/eara_chapter_reference.dart';
 import '../../domain/media_kind.dart' show mediaRequestHeaders;
 import '../../domain/source_host_policy.dart';
@@ -10,7 +11,16 @@ import '../../domain/track_node.dart';
 import 'eara_parser.dart';
 
 class EaraRepository {
-  EaraRepository({required this.backendBaseUri, required this.client}) {
+  EaraRepository({
+    required this.backendBaseUri,
+    required http.Client client,
+    Duration connectSendTimeout = defaultApiConnectSendTimeout,
+    Duration receiveTimeout = defaultApiReceiveTimeout,
+  }) : client = ApiTimeoutClient(
+         client,
+         connectSendTimeout: connectSendTimeout,
+         receiveTimeout: receiveTimeout,
+       ) {
     _validateBackendBaseUri(backendBaseUri);
   }
 
@@ -162,7 +172,8 @@ class EaraRepository {
       ..followRedirects = false
       ..headers.addAll(headers);
     final response = await client.send(request);
-    return http.Response.fromStream(response);
+    return http.Response.fromStream(response)
+        .timeout(defaultApiConnectSendTimeout + defaultApiReceiveTimeout);
   }
 
   static void _validateBackendBaseUri(Uri uri) {

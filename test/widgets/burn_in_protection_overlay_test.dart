@@ -124,4 +124,73 @@ void main() {
       findsNothing,
     );
   });
+
+  testWidgets('does not show the overlay after the app is backgrounded', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _app(enabled: true, playing: true, timeout: const Duration(seconds: 1)),
+    );
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump(const Duration(seconds: 2));
+
+    expect(
+      find.byKey(const ValueKey('burn-in-protection-overlay')),
+      findsNothing,
+    );
+  });
+
+  testWidgets('hides a visible overlay across background and resume', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _app(enabled: true, playing: true, timeout: const Duration(seconds: 1)),
+    );
+    await tester.pump(const Duration(seconds: 1));
+    final overlay = find.byKey(const ValueKey('burn-in-protection-overlay'));
+    expect(overlay, findsOneWidget);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump(const Duration(milliseconds: 1));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(overlay, findsNothing);
+  });
+
+  testWidgets('background widget updates cannot reveal the overlay on resume', (
+    tester,
+  ) async {
+    final timeout = ValueNotifier(const Duration(seconds: 1));
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: ValueListenableBuilder<Duration>(
+          valueListenable: timeout,
+          builder: (_, value, _) => BurnInProtectionOverlay(
+            enabled: true,
+            isPlaying: true,
+            idleTimeout: value,
+            child: const Center(child: Text('Player content')),
+          ),
+        ),
+      ),
+    );
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    expect(tester.binding.lifecycleState, AppLifecycleState.paused);
+    timeout.value = const Duration(seconds: 2);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 2));
+    expect(
+      find.byKey(const ValueKey('burn-in-protection-overlay')),
+      findsNothing,
+    );
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    expect(tester.binding.lifecycleState, AppLifecycleState.resumed);
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('burn-in-protection-overlay')),
+      findsNothing,
+    );
+  });
 }

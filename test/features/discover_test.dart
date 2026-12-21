@@ -11,6 +11,7 @@ import 'package:asmr_client/features/discover/discover_controller.dart';
 import 'package:asmr_client/features/account/asmr_one_account_controller.dart';
 import 'package:asmr_client/features/settings/app_settings_controller.dart';
 import 'package:asmr_client/domain/catalog_filters.dart';
+import 'package:asmr_client/domain/source_work.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -68,7 +69,44 @@ void main() {
   });
 
   test(
-    'Eara subtitle filtering uses local RJ matches and advances pages',
+    'coalesces concurrent feed loads and reuses the cached first page',
+    () async {
+      final response = Completer<http.Response>();
+      var requestCount = 0;
+      final controller = DiscoverController(
+        source: EaraRepository(
+          backendBaseUri: Uri.parse('https://backend.test'),
+          client: MockClient((_) {
+            requestCount++;
+            return response.future;
+          }),
+        ),
+        works: works,
+      );
+
+      final first = controller.loadFeed();
+      final second = controller.loadFeed();
+      await Future<void>.delayed(Duration.zero);
+      expect(requestCount, 1);
+
+      response.complete(
+        http.Response(
+          '{"items":[{"id":"cached","rj":"RJ000042","title":"Cached"}],'
+          '"total":1,"limit":20,"offset":0}',
+          200,
+        ),
+      );
+      await Future.wait([first, second]);
+      await controller.loadFeed();
+
+      expect(requestCount, 1);
+      expect(controller.results.single.title, 'Cached');
+      controller.dispose();
+    },
+  );
+
+  test(
+    'Eara ignores subtitle flags and does not search extra pages for them',
     () async {
       final requests = <http.Request>[];
       final source = EaraRepository(
@@ -82,14 +120,16 @@ void main() {
                     {
                       'id': 'eara-$index',
                       'rj': 'RJ${index.toString().padLeft(6, '0')}',
-                      'title': 'No subtitle $index',
+                      'title': 'Eara work $index',
+                      'has_subtitle': false,
                     },
                 ]
               : [
                   {
                     'id': 'eara-21',
                     'rj': 'RJ000021',
-                    'title': 'Local subtitle match',
+                    'title': 'Later Eara work',
+                    'has_subtitle': true,
                   },
                 ];
           return http.Response(
@@ -103,26 +143,20 @@ void main() {
           );
         }),
       );
-      final controller = DiscoverController(
-        source: source,
-        works: works,
-        localSubtitleRjs: const {'RJ000021'},
-      );
+      final controller = DiscoverController(source: source, works: works);
 
       await controller.setFilters(const CatalogFilters(hasSubtitle: true));
 
-      expect(controller.results.map((work) => work.title), [
-        'Local subtitle match',
-      ]);
-      expect(requests, hasLength(2));
+      expect(controller.results, hasLength(20));
+      expect(controller.results.first.title, 'Eara work 1');
+      expect(requests, hasLength(1));
       expect(requests.first.url.queryParameters, {
         'q': '',
         'limit': '20',
         'offset': '0',
         'sort': 'release',
       });
-      expect(requests.last.url.queryParameters['offset'], '20');
-      expect(controller.hasNextPage, isFalse);
+      expect(controller.hasNextPage, isTrue);
       controller.dispose();
     },
   );
@@ -933,6 +967,70 @@ void main() {
     expect(stored.sourceWorks.single.tracks.single.title, 'Voice');
     controller.dispose();
   });
+
+  test(
+    'loads ASMR.ONE work details in parallel and reuses the completed request',
+    () async {
+      final trackResponse = Completer<http.Response>();
+      final workResponse = Completer<http.Response>();
+      final requestPaths = <String>[];
+      final remote = AsmrOneRepository(
+        baseUri: Uri.parse('https://asmr-one.test'),
+        client: MockClient((request) {
+          requestPaths.add(request.url.path);
+          return switch (request.url.path) {
+            '/api/tracks/17' => trackResponse.future,
+            '/api/work/17' => workResponse.future,
+            _ => Future.value(http.Response('{"works":[]}', 200)),
+          };
+        }),
+      );
+      final account = _account(remote, works, database)..token = 'token';
+      final controller = DiscoverController(
+        source: EaraRepository(
+          backendBaseUri: Uri.parse('https://backend.test'),
+          client: MockClient((_) async => http.Response('{"items":[]}', 200)),
+        ),
+        works: works,
+        asmrOneSource: remote,
+        account: account,
+      );
+      const result = SourceWork(
+        sourceKey: 'asmr-one',
+        sourceId: '17',
+        rj: 'RJ001234',
+        title: 'Rain',
+      );
+
+      final first = controller.openWork(result);
+      final second = controller.openWork(result);
+      await _waitUntil(() => requestPaths.length == 2);
+      expect(requestPaths.toSet(), {'/api/tracks/17', '/api/work/17'});
+
+      trackResponse.complete(
+        http.Response(
+          '[{"id":"voice","title":"Voice.mp3","type":"audio",'
+          '"streamUrl":"https://media.test/voice.mp3"}]',
+          200,
+        ),
+      );
+      workResponse.complete(
+        http.Response(
+          '{"id":17,"original_workno":"RJ001234","title":"Rain detailed"}',
+          200,
+        ),
+      );
+      final details = await Future.wait([first, second]);
+      final cached = await controller.openWork(result);
+
+      expect(details.first.tracks.single.trackKey, 'root:0');
+      expect(details.last.title, 'Rain detailed');
+      expect(cached.title, 'Rain detailed');
+      expect(requestPaths, hasLength(2));
+      controller.dispose();
+      account.dispose();
+    },
+  );
 }
 
 Future<void> _waitUntil(bool Function() condition) async {

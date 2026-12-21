@@ -1,17 +1,17 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
+import 'developer_log.dart';
 import '../data/local/app_database.dart';
 import '../data/local/account_session_store.dart';
 import '../data/local/work_repository.dart';
 import '../data/local/app_settings_repository.dart';
-import '../data/local/local_subtitle_library.dart';
+import 'route_names.dart';
 import '../data/remote/asmr_one_repository.dart';
 import '../data/remote/eara_repository.dart';
 import '../domain/media_auth_policy.dart';
@@ -25,10 +25,12 @@ import '../features/discover/discover_screen.dart';
 import '../features/player/audio_playback_service.dart';
 import '../features/player/mini_player.dart';
 import '../features/player/full_player_screen.dart';
+import '../features/player/player_layout.dart';
 import '../features/player/playback_controller.dart';
 import '../features/saved/saved_screen.dart';
 import '../features/settings/settings_screen.dart';
 import '../widgets/burn_in_protection_overlay.dart';
+import '../widgets/glass_surface.dart';
 
 class MainShell extends StatefulWidget {
   const MainShell({
@@ -39,8 +41,8 @@ class MainShell extends StatefulWidget {
     this.accountController,
     this.sessionStore,
     this.settingsController,
-    this.subtitleLibrary,
     this.audioPlaybackService,
+    this.developerLogs,
   });
   final WorkRepository? workRepository;
   final EaraRepository? earaRepository;
@@ -48,16 +50,20 @@ class MainShell extends StatefulWidget {
   final AsmrOneAccountController? accountController;
   final AccountSessionStore? sessionStore;
   final AppSettingsController? settingsController;
-  final LocalSubtitleLibrary? subtitleLibrary;
   final AudioPlaybackService? audioPlaybackService;
+  final DeveloperLogService? developerLogs;
 
   @override
   State<MainShell> createState() => _MainShellState();
 }
 
-class _MainShellState extends State<MainShell> {
+class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   int _selectedIndex = 0;
+  late final PageController _mainPageController = PageController();
   final _contentNavigatorKey = GlobalKey<NavigatorState>();
+  bool _workDetailOnStack = false;
+  late final _ContentRouteObserver _contentRouteObserver =
+      _ContentRouteObserver(_onContentRoutesChanged);
   late final LibraryController? _library;
   late final DiscoverController? _feed;
   late final PlaybackController? _playback;
@@ -67,6 +73,7 @@ class _MainShellState extends State<MainShell> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     final works = widget.workRepository;
     final source = widget.earaRepository;
     final asmrOne = widget.asmrOneRepository;
@@ -83,6 +90,7 @@ class _MainShellState extends State<MainShell> {
                 widget.audioPlaybackService ??
                 JustAudioPlaybackService.production(),
             autoNext: () => _settings?.settings.autoNext ?? true,
+            developerLogs: widget.developerLogs,
             headersForTrack: (track) async {
               return _mediaHeaders(track.sourceKey, Uri.parse(track.uri));
             },
@@ -103,7 +111,7 @@ class _MainShellState extends State<MainShell> {
             account: widget.accountController,
             settings: _settings,
             works: works,
-            localSubtitleRjs: widget.subtitleLibrary?.workRjs ?? const {},
+            developerLogs: widget.developerLogs,
           );
     if (_settings != null && _feed != null) {
       _settings.addListener(_applyDefaultSource);
@@ -132,8 +140,15 @@ class _MainShellState extends State<MainShell> {
     }
   }
 
+  void _onContentRoutesChanged(bool workDetailOnStack) {
+    if (!mounted || _workDetailOnStack == workDetailOnStack) return;
+    setState(() => _workDetailOnStack = workDetailOnStack);
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _mainPageController.dispose();
     _library?.dispose();
     _feed?.dispose();
     widget.accountController?.dispose();
@@ -143,8 +158,16 @@ class _MainShellState extends State<MainShell> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final logs = widget.developerLogs;
+    if (logs == null) return;
+    unawaited(logs.record('应用生命周期 state=${state.name}').catchError((_) {}));
+  }
+
+  @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final safeAreaBottom = MediaQuery.paddingOf(context).bottom;
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle(
         statusBarColor: Colors.transparent,
@@ -158,59 +181,80 @@ class _MainShellState extends State<MainShell> {
         systemNavigationBarContrastEnforced: false,
       ),
       child: Scaffold(
+        extendBody: true,
         body: SafeArea(
+          top: false,
+          bottom: false,
           child: Stack(
             fit: StackFit.expand,
             children: [
               Navigator(
                 key: _contentNavigatorKey,
+                observers: [_contentRouteObserver],
                 onGenerateRoute: (settings) => MaterialPageRoute<void>(
                   settings: settings,
-                  builder: (_) => IndexedStack(
-                    index: _selectedIndex,
+                  builder: (_) => PageView(
+                    key: const ValueKey('main-shell-pages'),
+                    controller: _mainPageController,
+                    onPageChanged: (index) {
+                      if (_selectedIndex != index) {
+                        setState(() => _selectedIndex = index);
+                      }
+                    },
                     children: [
-                      DiscoverScreen(
-                        key: const ValueKey('home-feed'),
-                        controller: _feed,
-                        account: widget.accountController,
-                        library: _library,
-                        playback: _playback,
-                        mediaHeaders: _mediaHeaders,
-                        settings: _settings,
-                        subtitleLibrary: widget.subtitleLibrary,
-                        isFeedPage: true,
+                      _KeepAlivePage(
+                        child: DiscoverScreen(
+                          key: const ValueKey('home-feed'),
+                          controller: _feed,
+                          account: widget.accountController,
+                          library: _library,
+                          playback: _playback,
+                          mediaHeaders: _mediaHeaders,
+                          settings: _settings,
+                          isFeedPage: true,
+                        ),
                       ),
-                      _library == null
-                          ? const SavedScreen()
-                          : SavedScreen(
-                              controller: _library,
-                              account: widget.accountController,
-                              playback: _playback,
-                              mediaHeaders: _mediaHeaders,
-                              settings: _settings,
-                              subtitleLibrary: widget.subtitleLibrary,
-                              onTagTap: (tag) {
-                                _feed?.search(tag);
-                                setState(() => _selectedIndex = 0);
-                              },
-                            ),
-                      SettingsScreen(
-                        account: widget.accountController,
-                        defaultDiscoverySource: _feed?.selectedSource ?? 'eara',
-                        controller: _settings,
-                        subtitleLibrary: widget.subtitleLibrary,
+                      _KeepAlivePage(
+                        child: _library == null
+                            ? const SavedScreen()
+                            : SavedScreen(
+                                controller: _library,
+                                account: widget.accountController,
+                                playback: _playback,
+                                mediaHeaders: _mediaHeaders,
+                                settings: _settings,
+                                onLoadSourceTracks: _feed?.openWork,
+                                onTagTap: (tag) {
+                                  _feed?.search(tag);
+                                  _selectMainPage(0);
+                                },
+                              ),
+                      ),
+                      _KeepAlivePage(
+                        child: SettingsScreen(
+                          account: widget.accountController,
+                          defaultDiscoverySource:
+                              _feed?.selectedSource ?? 'eara',
+                          controller: _settings,
+                          developerLogs: widget.developerLogs,
+                        ),
                       ),
                     ],
                   ),
                 ),
               ),
               if (_selectedIndex != 2)
-                Positioned(
+                AnimatedPositioned(
+                  duration: const Duration(milliseconds: 240),
+                  curve: Curves.easeInOutCubic,
                   left: 0,
                   right: 0,
-                  bottom: 0,
+                  bottom: mainShellBottomInset(
+                    null,
+                    safeAreaBottom: safeAreaBottom,
+                    includeNavigationBar: !_workDetailOnStack,
+                  ),
                   child: Material(
-                    elevation: 8,
                     color: Colors.transparent,
                     child: MiniPlayer(
                       key: const ValueKey('mini-player-slot'),
@@ -233,13 +277,34 @@ class _MainShellState extends State<MainShell> {
             ],
           ),
         ),
-        bottomNavigationBar: _GlassNavigationBar(
-          selectedIndex: _selectedIndex,
-          onDestinationSelected: (index) =>
-              setState(() => _selectedIndex = index),
+        bottomNavigationBar: ClipRect(
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 240),
+            curve: Curves.easeInOutCubic,
+            height: _workDetailOnStack
+                ? 0
+                : mainShellNavigationBarHeight + safeAreaBottom,
+            child: _GlassNavigationBar(
+              selectedIndex: _selectedIndex,
+              onDestinationSelected: _selectMainPage,
+            ),
+          ),
         ),
       ),
     );
+  }
+
+  void _selectMainPage(int index) {
+    final target = index.clamp(0, 2);
+    if (target == _selectedIndex) return;
+    setState(() => _selectedIndex = target);
+    if (_mainPageController.hasClients) {
+      _mainPageController.animateToPage(
+        target,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+      );
+    }
   }
 
   Future<Map<String, String>> _mediaHeaders(String sourceKey, Uri uri) async {
@@ -255,7 +320,7 @@ class _MainShellState extends State<MainShell> {
   void _openFullPlayer() {
     final playback = _playback;
     if (playback == null || playback.currentTrack == null) return;
-    _contentNavigatorKey.currentState?.push(
+    Navigator.of(context, rootNavigator: true).push(
       MaterialPageRoute<void>(
         builder: (_) => FullPlayerScreen(
           controller: playback,
@@ -309,51 +374,58 @@ class _GlassNavigationBar extends StatelessWidget {
   final int selectedIndex;
   final ValueChanged<int> onDestinationSelected;
 
+  Widget _dockIcon(IconData icon) =>
+      Transform.translate(offset: const Offset(0, 2), child: Icon(icon));
+
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    return ClipRect(
-      child: BackdropFilter(
-        filter: ui.ImageFilter.blur(sigmaX: 34, sigmaY: 34),
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: colors.surface.withValues(alpha: 0.24),
-            border: Border(
-              top: BorderSide(color: colors.outline.withValues(alpha: 0.30)),
-            ),
-          ),
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final safeAreaBottom = MediaQuery.paddingOf(context).bottom;
+    return SizedBox(
+      height: mainShellNavigationBarHeight + safeAreaBottom,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(16, 8, 16, 8 + safeAreaBottom),
+        child: GlassSurface(
+          borderRadius: 28,
+          blurSigma: 24,
+          color: Colors.white.withValues(alpha: isDark ? 0.09 : 0.16),
           child: NavigationBarTheme(
             data: NavigationBarThemeData(
-              height: 72,
+              height: 56,
               backgroundColor: Colors.transparent,
               surfaceTintColor: Colors.transparent,
               shadowColor: Colors.transparent,
               elevation: 0,
-              indicatorColor: colors.primaryContainer.withValues(alpha: 0.68),
+              indicatorColor: colors.primary.withValues(alpha: 0.16),
+              indicatorShape: const StadiumBorder(),
               labelTextStyle: WidgetStatePropertyAll(
-                Theme.of(context).textTheme.labelMedium,
+                Theme.of(context).textTheme.labelSmall
+                    ?.copyWith(fontSize: 10, height: 1),
               ),
+              labelPadding: EdgeInsets.zero,
             ),
             child: NavigationBar(
+              key: const ValueKey('navigation-dock'),
               selectedIndex: selectedIndex,
               onDestinationSelected: onDestinationSelected,
-              destinations: const [
+              destinations: [
                 NavigationDestination(
                   key: ValueKey('navigation-主页'),
-                  icon: Icon(Icons.library_music_outlined),
-                  selectedIcon: Icon(Icons.library_music),
+                  icon: _dockIcon(Icons.library_music_outlined),
+                  selectedIcon: _dockIcon(Icons.library_music),
                   label: '主页',
                 ),
                 NavigationDestination(
                   key: ValueKey('navigation-收藏'),
-                  icon: Icon(Icons.bookmark_border),
-                  selectedIcon: Icon(Icons.bookmark),
+                  icon: _dockIcon(Icons.bookmark_border),
+                  selectedIcon: _dockIcon(Icons.bookmark),
                   label: '收藏',
                 ),
                 NavigationDestination(
                   key: ValueKey('navigation-设置'),
-                  icon: Icon(Icons.settings_outlined),
-                  selectedIcon: Icon(Icons.settings),
+                  icon: _dockIcon(Icons.settings_outlined),
+                  selectedIcon: _dockIcon(Icons.settings),
                   label: '设置',
                 ),
               ],
@@ -365,18 +437,81 @@ class _GlassNavigationBar extends StatelessWidget {
   }
 }
 
+class _KeepAlivePage extends StatefulWidget {
+  const _KeepAlivePage({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_KeepAlivePage> createState() => _KeepAlivePageState();
+}
+
+class _KeepAlivePageState extends State<_KeepAlivePage>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return widget.child;
+  }
+}
+
+class _ContentRouteObserver extends NavigatorObserver {
+  _ContentRouteObserver(this.onWorkDetailChanged);
+
+  final ValueChanged<bool> onWorkDetailChanged;
+  final List<Route<dynamic>> _routes = [];
+
+  bool get _hasWorkDetail =>
+      _routes.any((route) => route.settings.name == workDetailRouteName);
+
+  void _notify() => onWorkDetailChanged(_hasWorkDetail);
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    super.didPush(route, previousRoute);
+    _routes.add(route);
+    _notify();
+  }
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    super.didPop(route, previousRoute);
+    _routes.remove(route);
+    _notify();
+  }
+
+  @override
+  void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    super.didRemove(route, previousRoute);
+    _routes.remove(route);
+    _notify();
+  }
+
+  @override
+  void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) {
+    super.didReplace(newRoute: newRoute, oldRoute: oldRoute);
+    if (oldRoute != null) _routes.remove(oldRoute);
+    if (newRoute != null) _routes.add(newRoute);
+    _notify();
+  }
+}
+
 Future<AsmrAppDependencies> createProductionDependencies() async {
   final database = await AppDatabase.open();
   final supportDirectory = await getApplicationSupportDirectory();
-  final subtitleLibrary = LocalSubtitleLibrary(
-    storageDirectory: Directory(
-      '${supportDirectory.path}${Platform.pathSeparator}subtitles',
+  final developerLogs = DeveloperLogService(
+    file: File(
+      '${supportDirectory.path}${Platform.pathSeparator}developer.log',
     ),
   );
-  await subtitleLibrary.load();
+  await developerLogs.load();
   final works = WorkRepository(database: database);
   final settings = AppSettingsController(
     AppSettingsRepository(database: database),
+    developerLogs: developerLogs,
   );
   final sessionStore = AccountSessionStore();
   final httpClient = http.Client();
@@ -396,6 +531,7 @@ Future<AsmrAppDependencies> createProductionDependencies() async {
     sessionStore: sessionStore,
     works: works,
     database: database,
+    developerLogs: developerLogs,
   );
   return AsmrAppDependencies(
     database: database,
@@ -405,7 +541,7 @@ Future<AsmrAppDependencies> createProductionDependencies() async {
     accountController: account,
     sessionStore: sessionStore,
     settingsController: settings,
-    subtitleLibrary: subtitleLibrary,
+    developerLogs: developerLogs,
   );
 }
 
@@ -418,8 +554,8 @@ class AsmrAppDependencies {
     required this.accountController,
     required this.sessionStore,
     required this.settingsController,
-    this.subtitleLibrary,
     this.audioPlaybackService,
+    this.developerLogs,
   });
   final AppDatabase database;
   final WorkRepository workRepository;
@@ -428,6 +564,6 @@ class AsmrAppDependencies {
   final AsmrOneAccountController accountController;
   final AccountSessionStore sessionStore;
   final AppSettingsController settingsController;
-  final LocalSubtitleLibrary? subtitleLibrary;
   final AudioPlaybackService? audioPlaybackService;
+  final DeveloperLogService? developerLogs;
 }

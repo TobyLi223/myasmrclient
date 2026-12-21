@@ -31,5 +31,19 @@ void main() {
       ),
       isFalse,
     );
+    expect(
+      maySendAsmrOneToken(
+        sourceKey: 'asmr-one',
+        uri: Uri.parse('https://api.asmr-100.com/api/media/stream/hash'),
+      ),
+      isTrue,
+    );
+    expect(
+      maySendAsmrOneToken(
+        sourceKey: 'asmr-one',
+        uri: Uri.parse('http://api.asmr.one/api/media/stream/hash'),
+      ),
+      isFalse,
+    );
   });
 }

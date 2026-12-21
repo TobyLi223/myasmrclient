@@ -12,6 +12,7 @@ import 'package:asmr_client/features/player/playback_controller.dart';
 import 'package:asmr_client/features/settings/app_settings_scope.dart';
 import 'package:asmr_client/features/settings/app_settings_controller.dart';
 import 'package:asmr_client/data/local/app_settings_repository.dart';
+import 'package:asmr_client/widgets/cached_cover_image.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -70,13 +71,6 @@ void main() {
       await tester.tap(find.byTooltip('上一首'));
       await tester.pumpAndSettle();
       expect(controller.currentTrack?.trackKey, '1');
-      await tester.tap(find.text('One').first);
-      await tester.pumpAndSettle();
-      await tester.ensureVisible(find.byKey(const ValueKey('player-artwork')));
-      await tester.pumpAndSettle();
-      expect(find.text('正在播放'), findsOneWidget);
-      await tester.tap(find.byTooltip('收起播放器'));
-      await tester.pumpAndSettle();
       expect(find.byType(MiniPlayer), findsOneWidget);
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
@@ -84,7 +78,65 @@ void main() {
     }
   });
 
-  testWidgets('player style changes mini and full layouts live', (
+  testWidgets('mini player content taps delegate to the shell callback', (
+    tester,
+  ) async {
+    final audio = FakeAudioPlaybackService();
+    final controller = PlaybackController(
+      works: FakeWorkRepository(source),
+      audio: audio,
+    );
+    await controller.loadQueue(queue);
+    var openPlayerCount = 0;
+    try {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: MiniPlayer(
+              controller: controller,
+              onOpenPlayer: () => openPlayerCount++,
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('One').first);
+      await tester.pumpAndSettle();
+
+      expect(openPlayerCount, 1);
+      expect(find.text('正在播放'), findsNothing);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(controller.dispose);
+    }
+  });
+
+  testWidgets('mini player surface uses the dock corner radius', (
+    tester,
+  ) async {
+    final controller = PlaybackController(
+      works: FakeWorkRepository(source),
+      audio: FakeAudioPlaybackService(),
+    );
+    await controller.loadQueue(queue);
+    try {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: MiniPlayer(controller: controller)),
+        ),
+      );
+
+      final surface = tester.widget<ClipRRect>(
+        find.byKey(const ValueKey('mini-player-surface')),
+      );
+      expect(surface.borderRadius, BorderRadius.circular(28));
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(controller.dispose);
+    }
+  });
+
+  testWidgets('mini-player and full-player use the single remaining layout', (
     tester,
   ) async {
     final audio = FakeAudioPlaybackService();
@@ -103,37 +155,45 @@ void main() {
       Widget app() => MaterialApp(
         builder: (context, child) =>
             AppSettingsScope(controller: settings, child: child!),
-        home: Scaffold(body: MiniPlayer(controller: controller)),
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: MiniPlayer(
+              controller: controller,
+              onOpenPlayer: () => unawaited(
+                Navigator.of(context, rootNavigator: true).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => FullPlayerScreen(controller: controller),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
       );
       await tester.pumpWidget(app());
       expect(find.byKey(const ValueKey('mini-player-new')), findsOneWidget);
-      settings.settings = const AppSettings(playerStyle: 'compact');
-      settings.notifyListeners();
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('mini-player-compact')), findsOneWidget);
       expect(find.byTooltip('播放'), findsOneWidget);
       expect(find.byTooltip('上一首'), findsOneWidget);
       expect(find.byTooltip('下一首'), findsOneWidget);
 
       await tester.tap(find.text('One').first);
       await tester.pumpAndSettle();
-      final compactImage = tester.widget<Image>(
-        find.byKey(const ValueKey('player-artwork')),
+      expect(
+        tester.getSize(find.byKey(const ValueKey('player-artwork'))).width,
+        240,
       );
-      expect(compactImage.width, 160);
+      await tester.drag(find.byType(ListView).last, const Offset(0, -260));
+      await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('player-skip-backward')),
         findsOneWidget,
       );
       expect(find.byKey(const ValueKey('player-skip-forward')), findsOneWidget);
 
-      settings.settings = const AppSettings(playerStyle: 'new');
-      settings.notifyListeners();
-      await tester.pumpAndSettle();
-      final newImage = tester.widget<Image>(
-        find.byKey(const ValueKey('player-artwork')),
+      expect(
+        tester.getSize(find.byKey(const ValueKey('player-artwork'))).width,
+        240,
       );
-      expect(newImage.width, 240);
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.runAsync(controller.dispose);
@@ -142,7 +202,7 @@ void main() {
     }
   });
 
-  testWidgets('starting playback from the mini bar opens the full player', (
+  testWidgets('starting playback delegates opening to the shell callback', (
     tester,
   ) async {
     final audio = FakeAudioPlaybackService();
@@ -151,19 +211,22 @@ void main() {
       audio: audio,
     );
     await controller.loadQueue(queue);
+    var openPlayerCount = 0;
     try {
       await tester.pumpWidget(
         MaterialApp(
-          home: Scaffold(body: MiniPlayer(controller: controller)),
+          home: Scaffold(
+            body: MiniPlayer(
+              controller: controller,
+              onOpenPlayer: () => openPlayerCount++,
+            ),
+          ),
         ),
       );
       await tester.tap(find.byTooltip('播放'));
       await tester.pumpAndSettle();
       expect(controller.isPlaying, isTrue);
-      expect(find.text('正在播放'), findsOneWidget);
-      await tester.tap(find.byTooltip('收起播放器'));
-      await tester.pumpAndSettle();
-      expect(find.byType(MiniPlayer), findsOneWidget);
+      expect(openPlayerCount, 1);
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.runAsync(controller.dispose);
@@ -200,10 +263,7 @@ void main() {
       final progressWidth = tester.getSize(progressFinder).width;
       await tester.tapAt(progressTopLeft + Offset(progressWidth * 0.5, 4));
       expect(audio.lastSeek, const Duration(seconds: 50));
-      final artwork = tester.widget<Image>(find.byType(Image));
-      expect((artwork.image as NetworkImage).headers, {
-        'Referer': 'https://japaneseasmr.com/',
-      });
+      expect(find.byType(CachedCoverImage), findsOneWidget);
       expect(find.byKey(const ValueKey('player-loading')), findsOneWidget);
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
@@ -266,7 +326,10 @@ void main() {
       expect(sliderTheme.data.trackHeight, 5);
       expect(
         sliderTheme.data.secondaryActiveTrackColor,
-        Theme.of(tester.element(find.byType(Slider))).colorScheme.secondary,
+        Theme.of(tester.element(find.byType(Slider)))
+            .colorScheme
+            .secondary
+            .withValues(alpha: 0.58),
       );
       expect(find.byKey(const ValueKey('player-loading')), findsOneWidget);
     } finally {
@@ -286,20 +349,11 @@ void main() {
         MaterialApp(home: FullPlayerScreen(controller: controller)),
       );
       expect(find.byKey(const ValueKey('player-artwork')), findsOneWidget);
-      expect(
-        tester
-            .widget<Image>(find.byKey(const ValueKey('player-artwork')))
-            .image,
-        isA<NetworkImage>(),
+      final artwork = tester.widget<CachedCoverImage>(
+        find.byKey(const ValueKey('player-artwork')),
       );
-      expect(
-        (tester
-                    .widget<Image>(find.byKey(const ValueKey('player-artwork')))
-                    .image
-                as NetworkImage)
-            .headers,
-        {'Referer': 'https://japaneseasmr.com/'},
-      );
+      expect(artwork.url, queue.first.artworkUrl);
+      expect(artwork.sourceKey, queue.first.sourceKey);
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.runAsync(controller.dispose);

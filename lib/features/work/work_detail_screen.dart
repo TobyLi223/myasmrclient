@@ -1,10 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import '../../app/developer_log.dart';
+import '../../app/route_names.dart';
 import '../../data/local/work_repository.dart';
-import '../../data/local/local_subtitle_library.dart';
 import '../../domain/card_tag_category.dart';
 import '../../domain/media_kind.dart';
 import '../../domain/source_display_name.dart';
@@ -19,9 +21,9 @@ import '../media/image_viewer_screen.dart';
 import '../media/media_file_service.dart';
 import '../media/text_document_viewer_screen.dart';
 import '../media/video_player_screen.dart';
-import '../player/full_player_screen.dart';
 import '../player/playback_controller.dart';
 import '../player/player_layout.dart';
+import '../saved/saved_work_collections_dialog.dart';
 import '../settings/app_settings_scope.dart';
 import '../../widgets/cached_cover_image.dart';
 import '../../domain/work_card_metadata.dart';
@@ -82,11 +84,15 @@ String? _lowQualityStreamUrl(TrackNode track) {
 
 List<AudioTrack> audioTracksForSource(
   SourceWork source, {
-  LocalSubtitleLibrary? subtitleLibrary,
   String playbackQuality = 'quality',
 }) {
   final tracks = <AudioTrack>[];
-  for (final item in source.tracks) {
+  final orderedTracks = [...source.tracks]
+    ..sort((a, b) {
+      final byOrder = a.sortOrder.compareTo(b.sortOrder);
+      return byOrder == 0 ? a.trackKey.compareTo(b.trackKey) : byOrder;
+    });
+  for (final item in orderedTracks) {
     if (classifyMedia(item) != MediaKind.audio) continue;
     final url = playbackUrlForTrack(
       item,
@@ -94,7 +100,6 @@ List<AudioTrack> audioTracksForSource(
       playbackQuality: playbackQuality,
     );
     if (url == null) continue;
-    final localLyrics = _localSubtitleText(subtitleLibrary, source, item);
     tracks.add(
       AudioTrack(
         rj: source.rj,
@@ -105,8 +110,8 @@ List<AudioTrack> audioTracksForSource(
         album: source.title,
         artworkUrl: source.coverUrl,
         uri: url,
-        lyrics: localLyrics ?? _lyricsFromTrack(item),
-        lyricsUrl: localLyrics == null
+        lyrics: source.sourceKey == 'asmr-one' ? _lyricsFromTrack(item) : null,
+        lyricsUrl: source.sourceKey == 'asmr-one'
             ? _subtitleForTrack(item, source.tracks)
             : null,
       ),
@@ -115,25 +120,25 @@ List<AudioTrack> audioTracksForSource(
   return tracks;
 }
 
-String? _localSubtitleText(
-  LocalSubtitleLibrary? subtitleLibrary,
-  SourceWork source,
-  TrackNode audio,
-) {
-  final path = _trackPath(audio);
-  if (subtitleLibrary == null || path == null) return null;
-  return subtitleLibrary.textForTrack(rj: source.rj, trackPath: path);
-}
-
 String? _subtitleForTrack(TrackNode audio, List<TrackNode> tracks) {
   final audioPath = _trackPath(audio);
   if (audioPath == null) return null;
   final audioBase = _withoutExtension(audioPath.split('/').last);
   final subtitles = tracks.where((candidate) {
     final path = _trackPath(candidate);
-    return path != null &&
-        const ['.lrc', '.vtt', '.srt'].any(path.endsWith) &&
-        candidate.parentKey == audio.parentKey;
+    final mime = (candidate.mimeType ?? candidate.type)
+        .split(';')
+        .first
+        .trim()
+        .toLowerCase();
+    return candidate.parentKey == audio.parentKey &&
+        ((path != null &&
+                const ['.lrc', '.vtt', '.srt', '.txt'].any(path.endsWith)) ||
+            const {
+              'text/vtt',
+              'application/x-subrip',
+              'text/srt',
+            }.contains(mime));
   }).toList();
   final exact = subtitles.where((candidate) {
     final path = _trackPath(candidate)!;
@@ -199,22 +204,24 @@ class WorkDetailScreen extends StatefulWidget {
     required this.repository,
     required this.onChanged,
     this.playback,
-    this.onOpenPlayer,
+    this.initialSourceKey,
+    this.onLoadSourceTracks,
     this.mediaHeaders,
     this.account,
     this.favoriteSourceKey,
-    this.subtitleLibrary,
+    this.developerLogs,
   });
 
   final Work work;
   final WorkRepository repository;
   final Future<void> Function() onChanged;
   final PlaybackController? playback;
-  final VoidCallback? onOpenPlayer;
+  final String? initialSourceKey;
+  final Future<SourceWork> Function(SourceWork source)? onLoadSourceTracks;
   final MediaHeadersLoader? mediaHeaders;
   final AsmrOneAccountController? account;
   final String? favoriteSourceKey;
-  final LocalSubtitleLibrary? subtitleLibrary;
+  final DeveloperLogService? developerLogs;
 
   @override
   State<WorkDetailScreen> createState() => _WorkDetailScreenState();
@@ -227,7 +234,10 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
   late bool favorite = widget.work.isFavoriteForSource(
     widget.favoriteSourceKey,
   );
+  late Work _work = widget.work;
   bool _showSimilarWorks = true;
+  bool _loadingInitialTracks = false;
+  String? _initialTracksError;
   bool _similarLoading = false;
   String? _similarError;
   String? _loadedSimilarItemId;
@@ -238,6 +248,9 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
   void initState() {
     super.initState();
     widget.account?.addListener(_onAccountChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_loadInitialSourceTracks());
+    });
   }
 
   @override
@@ -259,6 +272,7 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
       _similarError = null;
       _loadSimilarWorksIfNeeded();
     } else if (oldWidget.work.rj != widget.work.rj) {
+      _work = widget.work;
       _loadedSimilarItemId = null;
       _similarWorks = const [];
       _similarError = null;
@@ -275,13 +289,70 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
   void _onAccountChanged() => _loadSimilarWorksIfNeeded();
 
   String? _similarSourceItemId() {
-    for (final source in widget.work.sourceWorks) {
+    for (final source in _work.sourceWorks) {
       if (source.sourceKey == 'asmr-one' && source.sourceId.isNotEmpty) {
         return source.sourceId;
       }
     }
     return null;
   }
+
+  Future<void> _loadInitialSourceTracks() async {
+    final sourceKey = widget.initialSourceKey;
+    final loadTracks = widget.onLoadSourceTracks;
+    if (sourceKey == null || loadTracks == null || _loadingInitialTracks) {
+      return;
+    }
+    SourceWork? source;
+    for (final candidate in _work.sourceWorks) {
+      if (candidate.sourceKey == sourceKey) {
+        source = candidate;
+        break;
+      }
+    }
+    if (source == null || source.tracks.isNotEmpty) return;
+
+    setState(() {
+      _loadingInitialTracks = true;
+      _initialTracksError = null;
+    });
+    try {
+      final detailed = await loadTracks(source);
+      if (!mounted) return;
+      setState(() {
+        _work = _workWithSource(detailed);
+        _loadingInitialTracks = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _initialTracksError = '文件列表加载失败';
+        _loadingInitialTracks = false;
+      });
+    }
+  }
+
+  Work _workWithSource(SourceWork replacement) => Work(
+    rj: _work.rj,
+    title: _work.title,
+    sourceWorks: [
+      for (final source in _work.sourceWorks)
+        if (source.sourceKey == replacement.sourceKey &&
+            source.sourceId == replacement.sourceId)
+          replacement
+        else
+          source,
+    ],
+    isFavorite: _work.isFavorite,
+    isCloudFavorite: _work.isCloudFavorite,
+    localFavoriteSources: _work.localFavoriteSources,
+    notes: _work.notes,
+    personalRating: _work.personalRating,
+    personalReview: _work.personalReview,
+    favoritedAt: _work.favoritedAt,
+    savedUpdatedAt: _work.savedUpdatedAt,
+    listeningState: _work.listeningState,
+  );
 
   void _loadSimilarWorksIfNeeded({bool retry = false}) {
     final account = widget.account;
@@ -339,16 +410,33 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
       if (!mounted || work == null) return;
       await Navigator.of(context).push(
         MaterialPageRoute<void>(
+          settings: const RouteSettings(name: workDetailRouteName),
           builder: (_) => WorkDetailScreen(
             work: work,
             repository: widget.repository,
             onChanged: widget.onChanged,
             playback: widget.playback,
-            onOpenPlayer: widget.onOpenPlayer,
+            initialSourceKey: 'asmr-one',
+            onLoadSourceTracks: (source) async {
+              final token = account.token;
+              if (token == null || token.isEmpty) {
+                throw StateError('请先登录 ASMR.ONE');
+              }
+              final tracks = await account.repository.getTracks(
+                token,
+                source.sourceId,
+              );
+              final detailed = await account.repository.getWork(
+                token,
+                source.sourceId,
+                tracks: tracks,
+              );
+              await widget.repository.upsertSourceWork(detailed);
+              return detailed;
+            },
             mediaHeaders: widget.mediaHeaders,
             account: account,
             favoriteSourceKey: 'asmr-one',
-            subtitleLibrary: widget.subtitleLibrary,
           ),
         ),
       );
@@ -360,17 +448,181 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
   }
 
   Future<void> _setFavorite(Work work, bool value) async {
+    final sourceKey = work.favoriteSourceFor(widget.favoriteSourceKey);
     if (widget.favoriteSourceKey == 'asmr-one') {
       final account = widget.account;
       if (account == null) throw StateError('ASMR.ONE 账户服务不可用');
       await account.setAsmrOneFavorite(work.rj, value);
-      return;
+    } else if (widget.favoriteSourceKey == 'eara' && widget.account != null) {
+      await widget.account!.setEaraFavorite(work.rj, value);
+    } else {
+      await widget.repository.setFavorite(work.rj, value, sourceKey: sourceKey);
     }
-    await widget.repository.setFavorite(
-      work.rj,
-      value,
-      sourceKey: work.favoriteSourceFor(widget.favoriteSourceKey),
-    );
+    final logs = widget.developerLogs;
+    if (logs != null) {
+      unawaited(
+        logs
+            .record('作品收藏更新 source=$sourceKey isFavorite=$value rj=${work.rj}')
+            .catchError((_) {}),
+      );
+    }
+  }
+
+  Future<void> _manageFavoriteTargets(Work work) async {
+    try {
+      final collections = await widget.repository.listSavedCollections();
+      final collectionIds = await widget.repository.listSavedCollectionIds([
+        work.rj,
+      ]);
+      final account = widget.account;
+      final cloudMemberships =
+          account != null &&
+              account.isLoggedIn &&
+              account.cloudPlaylists.isNotEmpty
+          ? await account.cloudPlaylistMembershipsFor(work.rj)
+          : const <String>{};
+      if (!mounted) return;
+
+      const localFavoriteId = 'local';
+      const officialFavouriteId = 'official-favourites';
+      const favoriteTargetId = localFavoriteId;
+      final selected = <String>{
+        if (widget.favoriteSourceKey == 'asmr-one'
+            ? work.localFavoriteSources.contains('local')
+            : work.isFavoriteForSource(widget.favoriteSourceKey))
+          favoriteTargetId,
+        if (widget.favoriteSourceKey == 'asmr-one' &&
+            account?.hasOfficialFavourite(work.rj) == true)
+          officialFavouriteId,
+        for (final id in collectionIds[work.rj] ?? const <int>{})
+          'collection-$id',
+        for (final id in cloudMemberships) 'cloud-$id',
+      };
+      final result = await showDialog<Set<String>>(
+        context: context,
+        builder: (_) => SavedWorkCollectionsDialog(
+          initiallySelected: selected,
+          localFavorite: SavedWorkCollectionTarget(
+            id: favoriteTargetId,
+            title: '本地收藏',
+            subtitle: widget.favoriteSourceKey == 'eara'
+                ? 'Eara'
+                : widget.favoriteSourceKey == 'asmr-one'
+                ? 'ASMR.ONE'
+                : null,
+          ),
+          officialFavourites:
+              widget.favoriteSourceKey == 'asmr-one' &&
+                  account?.isLoggedIn == true
+              ? const SavedWorkCollectionTarget(
+                  id: officialFavouriteId,
+                  title: '官方收藏夹',
+                  subtitle: 'asmr.one/favourites',
+                )
+              : null,
+          localCollections: [
+            for (final collection in collections)
+              SavedWorkCollectionTarget(
+                id: 'collection-${collection.id}',
+                title: collection.name,
+              ),
+          ],
+          cloudPlaylists: [
+            if (account != null && account.isLoggedIn)
+              for (final playlist in account.cloudPlaylists)
+                if (account.canAddWorksToCloudPlaylist(playlist))
+                  SavedWorkCollectionTarget(
+                    id: 'cloud-${playlist.id}',
+                    title: playlist.displayName,
+                    subtitle: switch (playlist.name) {
+                      '__SYS_PLAYLIST_LIKED' => '独立于官方收藏夹的系统歌单',
+                      AsmrOneAccountController.otherSourcePlaylistName =>
+                        widget.favoriteSourceKey == 'eara'
+                            ? '随 Eara 本地收藏同步'
+                            : null,
+                      _ => null,
+                    },
+                    enabled:
+                        !(playlist.name ==
+                                AsmrOneAccountController
+                                    .otherSourcePlaylistName &&
+                            widget.favoriteSourceKey == 'eara'),
+                  ),
+          ],
+        ),
+      );
+      if (result == null || !mounted) return;
+
+      final wasFavorite = selected.contains(favoriteTargetId);
+      final shouldFavorite = result.contains(favoriteTargetId);
+      if (wasFavorite != shouldFavorite) {
+        if (widget.favoriteSourceKey == 'asmr-one') {
+          await widget.repository.setFavorite(
+            work.rj,
+            shouldFavorite,
+            sourceKey: 'local',
+          );
+        } else {
+          await _setFavorite(work, shouldFavorite);
+        }
+      }
+
+      if (account != null && account.isLoggedIn) {
+        final wasOfficialFavourite = selected.contains(officialFavouriteId);
+        final shouldBeOfficialFavourite = result.contains(officialFavouriteId);
+        if (wasOfficialFavourite != shouldBeOfficialFavourite) {
+          final synced = await account.setAsmrOneOfficialFavourite(
+            work.rj,
+            shouldBeOfficialFavourite,
+          );
+          if (!synced) throw StateError('官方收藏夹同步失败');
+        }
+      }
+
+      for (final collection in collections) {
+        final id = 'collection-${collection.id}';
+        final wasMember = selected.contains(id);
+        final shouldBeMember = result.contains(id);
+        if (wasMember == shouldBeMember) continue;
+        await widget.repository.setSavedCollectionMembership(
+          collection.id,
+          work.rj,
+          shouldBeMember,
+        );
+      }
+
+      var changedCloudMembership = false;
+      if (account != null && account.isLoggedIn) {
+        for (final playlist in account.cloudPlaylists) {
+          final id = 'cloud-${playlist.id}';
+          final wasMember = selected.contains(id);
+          final shouldBeMember = result.contains(id);
+          if (wasMember == shouldBeMember) continue;
+          await account.setCloudPlaylistMembership(
+            playlistId: playlist.id,
+            rj: work.rj,
+            isMember: shouldBeMember,
+            currentMembership: wasMember,
+            refreshSelected: false,
+          );
+          changedCloudMembership = true;
+        }
+      }
+      if (changedCloudMembership) await account?.refreshSelectedCloudPlaylist();
+      if (mounted) {
+        setState(() {
+          favorite = widget.favoriteSourceKey == 'asmr-one'
+              ? result.contains(favoriteTargetId) ||
+                    result.contains(officialFavouriteId)
+              : result.contains(favoriteTargetId);
+        });
+      }
+      await widget.onChanged();
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('更新收藏位置失败：$error')));
+    }
   }
 
   @override
@@ -405,21 +657,23 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
                   .showSnackBar(SnackBar(content: Text('收藏同步失败：$error')));
             }
           },
+          onLongPress: () => _manageFavoriteTargets(widget.work),
         ),
       ],
     ),
     body: ListView(
-      padding: EdgeInsets.fromLTRB(16, 12, 16, 28 + playerInset),
+      padding: EdgeInsets.fromLTRB(
+        16,
+        12,
+        16,
+        28 + playerInset + MediaQuery.paddingOf(context).bottom,
+      ),
       children: [
-        Text(
-          widget.work.title,
-          style: Theme.of(context).textTheme.headlineSmall,
-        ),
+        Text(_work.title, style: Theme.of(context).textTheme.headlineSmall),
         const SizedBox(height: 18),
         Text('来源与文件', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 8),
-        for (final source in widget.work.sourceWorks)
-          _sourceSection(context, source),
+        for (final source in _work.sourceWorks) _sourceSection(context, source),
         if (_showSimilarWorks) _similarWorksSection(context),
       ],
     ),
@@ -505,6 +759,7 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
                           height: 48,
                           child: CachedCoverImage(
                             url: similar.coverUrl!,
+                            sourceKey: similar.sourceKey,
                             decodeWidth: 128,
                           ),
                         ),
@@ -553,6 +808,7 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
                       height: 76,
                       child: CachedCoverImage(
                         url: coverUri.toString(),
+                        sourceKey: source.sourceKey,
                         decodeWidth: 256,
                       ),
                     ),
@@ -577,7 +833,18 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
                       if (sourceDuration != null)
                         Padding(
                           padding: const EdgeInsets.only(top: 4),
-                          child: Text('总时长：${_formatDuration(sourceDuration)}'),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.schedule,
+                                size: 15,
+                                color: colors.onSurfaceVariant,
+                              ),
+                              const SizedBox(width: 3),
+                              Text('总时长：${_formatDuration(sourceDuration)}'),
+                            ],
+                          ),
                         ),
                     ],
                   ),
@@ -601,7 +868,30 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
               ),
             ],
             const Divider(height: 20),
-            if (roots.isEmpty)
+            if (roots.isEmpty &&
+                _loadingInitialTracks &&
+                source.sourceKey == widget.initialSourceKey)
+              const Padding(
+                key: ValueKey('work-detail-track-loading'),
+                padding: EdgeInsets.symmetric(vertical: 12),
+                child: Center(child: CircularProgressIndicator()),
+              )
+            else if (roots.isEmpty &&
+                _initialTracksError != null &&
+                source.sourceKey == widget.initialSourceKey)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Row(
+                  children: [
+                    Expanded(child: Text(_initialTracksError!)),
+                    TextButton(
+                      onPressed: _loadInitialSourceTracks,
+                      child: const Text('重试'),
+                    ),
+                  ],
+                ),
+              )
+            else if (roots.isEmpty)
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 8),
                 child: Text('暂无文件列表'),
@@ -823,7 +1113,11 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
       collapsedBackgroundColor: Theme.of(context)
           .colorScheme
           .surfaceContainerLow,
-      title: Text(track.title.isEmpty ? '文件夹' : track.title),
+      title: Text(
+        track.title.isEmpty ? '文件夹' : track.title,
+        maxLines: null,
+        softWrap: true,
+      ),
       subtitle: Text(
         parts.join(' · '),
         maxLines: 1,
@@ -856,15 +1150,43 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
       action = () async {
         final playable = audioTracksForSource(
           source,
-          subtitleLibrary: widget.subtitleLibrary,
           playbackQuality: playbackQuality,
         );
         final index = playable.indexWhere(
-          (item) => item.trackKey == track.trackKey,
+          (item) =>
+              item.trackKey == track.trackKey &&
+              item.uri ==
+                  playbackUrlForTrack(
+                    track,
+                    sourceKey: source.sourceKey,
+                    playbackQuality: playbackQuality,
+                  ),
         );
+        final logs = widget.developerLogs;
+        if (logs != null) {
+          unawaited(
+            logs
+                .record(
+                  '音轨选择 source=${source.sourceKey} '
+                  'sourceId=${source.sourceId} track=${track.trackKey} '
+                  'playableCount=${playable.length} selectedIndex=$index',
+                  level: index < 0
+                      ? DeveloperLogLevel.warning
+                      : DeveloperLogLevel.info,
+                )
+                .catchError((_) {}),
+          );
+        }
         if (index >= 0) {
-          await widget.playback!.playQueue(playable, initialIndex: index);
-          if (mounted) _openPlayer();
+          await widget.playback!.playQueue(
+            playable,
+            initialIndex: index,
+            restoreSavedPosition: false,
+          );
+        } else if (context.mounted) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(const SnackBar(content: Text('此文件暂时无法播放，请刷新文件列表后重试')));
         }
       };
     } else if (canOpen && kind == MediaKind.video) {
@@ -889,6 +1211,7 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
           MaterialPageRoute<void>(
             builder: (_) => ImageViewerScreen(
               track: track,
+              sourceKey: source.sourceKey,
               headers: headers,
               playback: widget.playback,
             ),
@@ -929,8 +1252,8 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
       leading: _typeIcon(kind, colors, track: track),
       title: Text(
         track.title.isEmpty ? track.type : track.title,
-        maxLines: 2,
-        overflow: TextOverflow.ellipsis,
+        maxLines: null,
+        softWrap: true,
       ),
       subtitle: Text(
         facts.join(' · '),
@@ -991,45 +1314,6 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
     );
   }
 
-  void _openPlayer() {
-    final callback = widget.onOpenPlayer;
-    if (callback != null) {
-      callback();
-      return;
-    }
-    final playback = widget.playback;
-    if (playback == null) return;
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => FullPlayerScreen(
-          controller: playback,
-          isFavorite: (rj) => rj == widget.work.rj && favorite,
-          onFavorite: (rj) async {
-            final work = await widget.repository.getWork(rj);
-            final activeSourceKey =
-                widget.favoriteSourceKey ??
-                widget.playback?.currentTrack?.sourceKey;
-            final isFavorite =
-                work?.isFavoriteForSource(activeSourceKey) ?? false;
-            final next = !isFavorite;
-            if (work != null && activeSourceKey == 'asmr-one') {
-              await widget.account?.setAsmrOneFavorite(rj, next);
-            } else if (work != null) {
-              await widget.repository.setFavorite(
-                rj,
-                next,
-                sourceKey: work.favoriteSourceFor(activeSourceKey),
-              );
-            }
-            if (!mounted) return;
-            if (rj == widget.work.rj) setState(() => favorite = next);
-            await widget.onChanged();
-          },
-        ),
-      ),
-    );
-  }
-
   Future<Map<String, String>> _headersFor(String sourceKey, Uri uri) async =>
       await widget.mediaHeaders?.call(sourceKey, uri) ?? const {};
 
@@ -1038,12 +1322,30 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
     TrackNode track,
     String sourceKey,
   ) async {
+    final logs = widget.developerLogs;
+    if (logs != null) {
+      unawaited(
+        logs
+            .record('媒体下载开始 source=$sourceKey track=${track.trackKey}')
+            .catchError((_) {}),
+      );
+    }
     try {
       final rawUrl = track.downloadUrl ?? track.streamUrl;
       final headers = rawUrl == null
           ? const <String, String>{}
           : await _headersFor(sourceKey, Uri.parse(rawUrl));
       final file = await downloadMediaFile(track, headers: headers);
+      if (logs != null) {
+        unawaited(
+          logs
+              .record(
+                '媒体下载完成 source=$sourceKey track=${track.trackKey} '
+                'bytes=${file.lengthSync()}',
+              )
+              .catchError((_) {}),
+        );
+      }
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -1055,6 +1357,17 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
         ),
       );
     } catch (error) {
+      if (logs != null) {
+        unawaited(
+          logs
+              .record(
+                '媒体下载失败 source=$sourceKey track=${track.trackKey} '
+                'errorType=${error.runtimeType}',
+                level: DeveloperLogLevel.warning,
+              )
+              .catchError((_) {}),
+        );
+      }
       if (!context.mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('下载失败：$error')));

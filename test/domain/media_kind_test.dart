@@ -73,8 +73,15 @@ void main() {
     expect(mediaRequestHeaders(Uri.parse('https://v.weeab0o.xyz/a.m3u8')), {
       'Referer': 'https://japaneseasmr.com/',
     });
+    expect(mediaRequestHeaders(Uri.parse('https://pic.weeabo0.xyz/a')), {
+      'Referer': 'https://japaneseasmr.com/',
+    });
     expect(
-      mediaRequestHeaders(Uri.parse('https://pic.weeabo0.xyz/a')),
+      mediaRequestHeaders(Uri.parse('https://pic.weeabo0.xyz.evil/a')),
+      isEmpty,
+    );
+    expect(
+      mediaRequestHeaders(Uri.parse('https://x.pic.weeabo0.xyz/a')),
       isEmpty,
     );
     expect(

@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'card_tag_category.dart';
+import 'media_kind.dart';
 import 'source_work.dart';
 
 class WorkCardMetadata {
@@ -21,6 +22,11 @@ class WorkCardMetadata {
   String? valueFor(CardTagCategory category) => _values[category];
   List<String> get languageLabels =>
       languages.map((edition) => edition.label).toSet().toList();
+  List<String> get compactLanguageLabels => languages
+      .map((edition) => edition.compactLabel)
+      .whereType<String>()
+      .toSet()
+      .toList(growable: false);
 
   factory WorkCardMetadata.fromSourceWork(SourceWork work) {
     final raw = _decode(work.metadataJson);
@@ -146,6 +152,7 @@ class WorkCardMetadata {
         ? null
         : _first(raw, const ['userRating', 'user_rating']);
 
+    final effectiveDuration = work.duration ?? _audioDurationFromTracks(work);
     final multilingual = _join([
       languages.map((edition) => edition.label).toSet().join(' · '),
       if (translated) '翻译版',
@@ -178,8 +185,8 @@ class WorkCardMetadata {
       if (_dateLabel(releaseDate) != null)
         CardTagCategory.releaseDate: _dateLabel(releaseDate)!,
       if (multilingual.isNotEmpty) CardTagCategory.multilingual: multilingual,
-      if (!isEara && work.duration != null && work.duration! > Duration.zero)
-        CardTagCategory.duration: _formatDuration(work.duration!),
+      if (effectiveDuration != null && effectiveDuration > Duration.zero)
+        CardTagCategory.duration: _formatDuration(effectiveDuration),
       if (_names(circle).isNotEmpty) CardTagCategory.circle: _names(circle),
       if (_names(voices).isNotEmpty)
         CardTagCategory.voiceActors: _names(voices),
@@ -239,11 +246,16 @@ class WorkCardMetadata {
         fallbackTitle: _isTranslation(translation) ? currentTitle : null,
       );
     }
-    if (currentLanguage == null || result.length <= 1) return result;
-    final normalizedCurrent = _normalizeLanguage(currentLanguage);
+    if (currentLanguage == null) return result;
+    final normalizedCurrent =
+        _canonicalLanguageCode(currentLanguage) ??
+        _normalizeLanguage(currentLanguage);
     return result
         .where(
-          (edition) => _normalizeLanguage(edition.code) != normalizedCurrent,
+          (edition) =>
+              (_canonicalLanguageCode(edition.code) ??
+                  _normalizeLanguage(edition.code)) !=
+              normalizedCurrent,
         )
         .toList(growable: false);
   }
@@ -255,7 +267,7 @@ class WorkCardMetadata {
       return nested is List ? nested : [value];
     }
     if (value is String && value.trim().isNotEmpty) {
-      return value.split(RegExp(r'[,;|，、]'));
+      return value.split(RegExp(r'[,;|/，、；]+'));
     }
     return const [];
   }
@@ -273,6 +285,9 @@ class WorkCardMetadata {
       'locale',
       'language_code',
       'languageCode',
+      'language_name',
+      'languageName',
+      'label',
       'name',
     ]) {
       final candidate = value[key];
@@ -350,9 +365,9 @@ class WorkCardMetadata {
   static String _normalizeLanguage(String code) =>
       code.trim().toLowerCase().replaceAll('_', '-');
 
-  static String _languageLabel(String code) {
+  static String? _canonicalLanguageCode(String code) {
     final normalized = _normalizeLanguage(code);
-    if (const [
+    if (const {
       'ja',
       'ja-jp',
       'jp',
@@ -362,10 +377,10 @@ class WorkCardMetadata {
       '日语',
       '日文',
       '日',
-    ].contains(normalized)) {
-      return '日语';
+    }.contains(normalized)) {
+      return 'ja';
     }
-    if (const [
+    if (const {
       'zh',
       'zh-cn',
       'zh-hans',
@@ -380,10 +395,12 @@ class WorkCardMetadata {
       '简',
       '简体',
       '简体中文',
-    ].contains(normalized)) {
-      return '简体中文';
+      '简體',
+      '简體中文',
+    }.contains(normalized)) {
+      return 'zh-hans';
     }
-    if (const [
+    if (const {
       'zh-tw',
       'zh-hk',
       'zh-mo',
@@ -400,10 +417,10 @@ class WorkCardMetadata {
       '繁體',
       '繁体中文',
       '繁體中文',
-    ].contains(normalized)) {
-      return '繁体中文';
+    }.contains(normalized)) {
+      return 'zh-hant';
     }
-    if (const [
+    if (const {
       'en',
       'en-us',
       'en-gb',
@@ -412,10 +429,36 @@ class WorkCardMetadata {
       '英语',
       '英文',
       '英',
-    ].contains(normalized)) {
-      return '英语';
+    }.contains(normalized)) {
+      return 'en';
     }
-    return code;
+    if (const {
+      'ko',
+      'ko-kr',
+      'kor',
+      'korean',
+      '한국어',
+      '韩语',
+      '韓語',
+      '韩文',
+      '韓文',
+      '한글',
+      '韩',
+    }.contains(normalized)) {
+      return 'ko';
+    }
+    return null;
+  }
+
+  static String _languageLabel(String code) {
+    return switch (_canonicalLanguageCode(code)) {
+      'ja' => '日语',
+      'zh-hans' => '简体中文',
+      'zh-hant' => '繁体中文',
+      'en' => '英语',
+      'ko' => '韩语',
+      _ => code,
+    };
   }
 
   static Map<String, dynamic> _decode(String? json) {
@@ -621,7 +664,11 @@ class WorkCardMetadata {
               _normalizeLanguage(edition.code) == 'zh-cn',
         );
     final display = isSimplifiedChinese && value == 5 ? 4.8 : value;
-    return display.toStringAsFixed(1);
+    final formatted = display
+        .toStringAsFixed(2)
+        .replaceFirst(RegExp(r'0+$'), '')
+        .replaceFirst(RegExp(r'\.$'), '');
+    return formatted.contains('.') ? formatted : '$formatted.0';
   }
 
   static String? _dateLabel(dynamic value) {
@@ -638,19 +685,20 @@ class WorkCardMetadata {
   }
 
   static String _formatDuration(Duration duration) {
-    final hours = duration.inHours;
-    final minutes = duration.inMinutes.remainder(60);
-    final seconds = duration.inSeconds.remainder(60);
-    if (duration.inSeconds == 0) return '不到 1 秒';
-    final parts = <String>[];
-    if (hours > 0) {
-      parts.add('$hours 小时');
-      if (minutes > 0) parts.add('$minutes 分钟');
-    } else if (duration.inMinutes > 0) {
-      parts.add('${duration.inMinutes} 分钟');
+    final minutes = (duration.inSeconds / 60).round().clamp(1, 999999);
+    if (minutes < 60) return '${minutes}min';
+    return '${(minutes / 60).toStringAsFixed(1)}h';
+  }
+
+  static Duration? _audioDurationFromTracks(SourceWork work) {
+    var milliseconds = 0;
+    for (final track in work.tracks) {
+      if (classifyMedia(track) != MediaKind.audio || track.duration == null) {
+        continue;
+      }
+      milliseconds += track.duration!.inMilliseconds;
     }
-    if (seconds > 0) parts.add('$seconds 秒');
-    return parts.join(' ');
+    return milliseconds == 0 ? null : Duration(milliseconds: milliseconds);
   }
 }
 
@@ -666,4 +714,13 @@ class WorkLanguageEdition {
   final String label;
   final String? title;
   final String? workId;
+
+  String? get compactLabel => switch (label) {
+    '日语' => '日',
+    '简体中文' => '简',
+    '繁体中文' => '繁',
+    '英语' => '英',
+    '韩语' => '韩',
+    _ => null,
+  };
 }

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
+import '../../data/remote/api_http_client.dart';
 import '../../domain/media_kind.dart';
 import '../../domain/track_node.dart';
 
@@ -43,7 +44,7 @@ Future<File> downloadMediaFile(
     throw const FormatException('文件地址无效');
   }
 
-  final client = http.Client();
+  final client = ApiTimeoutClient(http.Client());
   final request = http.Request('GET', uri)
     ..headers.addAll({...mediaRequestHeaders(uri), ...headers});
   try {

@@ -26,8 +26,8 @@ class AsmrApp extends StatelessWidget {
             accountController: dependencies!.accountController,
             sessionStore: dependencies!.sessionStore,
             settingsController: dependencies!.settingsController,
-            subtitleLibrary: dependencies!.subtitleLibrary,
             audioPlaybackService: dependencies!.audioPlaybackService,
+            developerLogs: dependencies!.developerLogs,
           );
     final home = settings == null
         ? shell

@@ -10,6 +10,7 @@ class LibraryController extends ChangeNotifier {
   final WorkRepository works;
   List<Work> library = const [];
   List<Work> saved = const [];
+  List<Work> reviewed = const [];
   List<SavedCollection> savedCollections = const [];
   Map<String, Set<int>> savedCollectionIds = const {};
   Map<String, int> savedSourceCounts = const {};
@@ -19,6 +20,7 @@ class LibraryController extends ChangeNotifier {
   SavedSortOption savedSort = SavedSortOption.updatedAt;
   SavedSortDirection savedSortDirection = SavedSortDirection.descending;
   ListeningState? savedListeningState;
+  bool showPersonalReviews = false;
   bool isLoading = false;
   String? error;
 
@@ -63,6 +65,21 @@ class LibraryController extends ChangeNotifier {
   Future<void> setListeningState(String rj, ListeningState state) async {
     await works.setListeningState(rj, state);
     await reloadSaved();
+  }
+
+  Future<void> setPersonalReview(
+    String rj, {
+    required double? rating,
+    required String? reviewText,
+  }) async {
+    await works.setPersonalReview(rj, rating: rating, reviewText: reviewText);
+    await reloadSaved();
+  }
+
+  Future<void> setShowPersonalReviews(bool value) async {
+    if (showPersonalReviews == value) return;
+    showPersonalReviews = value;
+    notifyListeners();
   }
 
   Future<void> selectSavedCollection(int? collectionId) async {
@@ -133,6 +150,7 @@ class LibraryController extends ChangeNotifier {
       collectionId: selectedSavedCollectionId,
       sourceKey: selectedSavedSourceKey,
     );
+    reviewed = await works.listPersonalReviews();
     savedCollectionIds = await works.listSavedCollectionIds(
       saved.map((work) => work.rj),
     );

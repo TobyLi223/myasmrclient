@@ -1,32 +1,27 @@
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 
-import '../domain/media_kind.dart';
+import '../data/local/disk_image_cache.dart';
 
 /// Disk-cached cover art with a bounded decoded size for catalog scrolling.
 class CachedCoverImage extends StatefulWidget {
   const CachedCoverImage({
     super.key,
     required this.url,
+    this.sourceKey,
+    this.headers = const {},
     this.fit = BoxFit.cover,
     this.decodeWidth = 512,
     this.fallbackAspectRatio = 1,
   });
 
   final String? url;
+  final String? sourceKey;
+  final Map<String, String> headers;
   final BoxFit fit;
   final int decodeWidth;
   final double fallbackAspectRatio;
-
-  static final CacheManager _cache = CacheManager(
-    Config(
-      'asmr-client-cover-art',
-      stalePeriod: const Duration(days: 30),
-      maxNrOfCacheObjects: 400,
-    ),
-  );
 
   @override
   State<CachedCoverImage> createState() => _CachedCoverImageState();
@@ -44,7 +39,11 @@ class _CachedCoverImageState extends State<CachedCoverImage> {
   @override
   void didUpdateWidget(covariant CachedCoverImage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.url != widget.url) _load();
+    if (oldWidget.url != widget.url ||
+        oldWidget.sourceKey != widget.sourceKey ||
+        oldWidget.headers.toString() != widget.headers.toString()) {
+      _load();
+    }
   }
 
   void _load() {
@@ -54,9 +53,10 @@ class _CachedCoverImageState extends State<CachedCoverImage> {
       _file = null;
       return;
     }
-    _file = CachedCoverImage._cache.getSingleFile(
-      uri.toString(),
-      headers: mediaRequestHeaders(uri),
+    _file = DiskImageCache.instance.getFile(
+      uri,
+      sourceKey: widget.sourceKey,
+      headers: widget.headers,
     );
   }
 

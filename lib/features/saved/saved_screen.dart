@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../app/route_names.dart';
 import '../../domain/card_tag_category.dart';
 import '../../domain/saved_work_options.dart';
 import '../../domain/source_work.dart';
@@ -7,7 +8,6 @@ import '../../domain/source_display_name.dart';
 import '../../domain/work.dart';
 import '../../domain/global_keyword_filter.dart';
 import '../../domain/work_card_metadata.dart';
-import '../../data/local/local_subtitle_library.dart';
 import '../../data/remote/asmr_one_repository.dart';
 import '../account/asmr_one_account_controller.dart';
 import '../discover/work_card.dart';
@@ -26,8 +26,8 @@ class SavedScreen extends StatelessWidget {
     this.playback,
     this.mediaHeaders,
     this.settings,
-    this.subtitleLibrary,
     this.onTagTap,
+    this.onLoadSourceTracks,
   });
 
   final LibraryController? controller;
@@ -35,8 +35,8 @@ class SavedScreen extends StatelessWidget {
   final PlaybackController? playback;
   final MediaHeadersLoader? mediaHeaders;
   final AppSettingsController? settings;
-  final LocalSubtitleLibrary? subtitleLibrary;
   final ValueChanged<String>? onTagTap;
+  final Future<SourceWork> Function(SourceWork source)? onLoadSourceTracks;
 
   @override
   Widget build(BuildContext context) {
@@ -63,7 +63,6 @@ class SavedScreen extends StatelessWidget {
         final minimumCardWidth = isLandscape
             ? settings?.settings.cardMinWidthLandscape ?? 360
             : settings?.settings.cardMinWidth ?? 170;
-        final useListLayout = settings?.settings.useListLayout ?? false;
         final colorCardsByAge = settings?.settings.colorCardsByAge ?? false;
         final globalFilter = GlobalKeywordFilter.parse(
           settings?.settings.globalFilterText ?? '',
@@ -88,9 +87,14 @@ class SavedScreen extends StatelessWidget {
               return passesGlobalFilter(_cardSource(work));
             })
             .toList(growable: false);
+        final visibleReviewed = c.reviewed
+            .where((work) => passesGlobalFilter(_cardSource(work)))
+            .toList(growable: false);
         final accountController = account;
         final showCloudPlaylists =
             accountController?.showCloudPlaylists ?? false;
+        final showPersonalReviews =
+            !showCloudPlaylists && c.showPersonalReviews;
         final selectedCloudPlaylist = accountController == null
             ? null
             : _selectedCloudPlaylist(accountController);
@@ -111,9 +115,16 @@ class SavedScreen extends StatelessWidget {
             const <Work>[];
         final displayedCount = showCloudPlaylists
             ? visibleCloudWorks.length
+            : showPersonalReviews
+            ? visibleReviewed.length
             : visibleSaved.length;
         return Padding(
-          padding: const EdgeInsets.fromLTRB(14, 18, 14, 8),
+          padding: EdgeInsets.fromLTRB(
+            14,
+            MediaQuery.paddingOf(context).top + 18,
+            14,
+            8,
+          ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -121,7 +132,11 @@ class SavedScreen extends StatelessWidget {
                 children: [
                   Expanded(
                     child: Text(
-                      showCloudPlaylists ? '账号歌单' : '我的收藏',
+                      showCloudPlaylists
+                          ? '云端收藏'
+                          : showPersonalReviews
+                          ? '我的评价'
+                          : '本地收藏',
                       style: Theme.of(context).textTheme.titleLarge
                           ?.copyWith(fontWeight: FontWeight.w700),
                     ),
@@ -129,7 +144,11 @@ class SavedScreen extends StatelessWidget {
                   Text('$displayedCount 部'),
                   const SizedBox(width: 8),
                   IconButton(
-                    tooltip: showCloudPlaylists ? '刷新账号歌单' : '刷新收藏',
+                    tooltip: showCloudPlaylists
+                        ? '刷新云端收藏'
+                        : showPersonalReviews
+                        ? '刷新个人评价'
+                        : '刷新收藏',
                     onPressed: showCloudPlaylists
                         ? accountController == null ||
                                   accountController.isLoadingCloudPlaylists
@@ -142,31 +161,54 @@ class SavedScreen extends StatelessWidget {
                   ),
                 ],
               ),
-              if (accountController != null)
-                Center(
-                  child: SegmentedButton<bool>(
-                    segments: const [
-                      ButtonSegment(value: false, label: Text('本地收藏')),
-                      ButtonSegment(value: true, label: Text('账号歌单')),
-                    ],
-                    selected: {showCloudPlaylists},
-                    onSelectionChanged: (selection) {
-                      final showCloud = selection.first;
-                      accountController.setShowCloudPlaylists(showCloud);
-                      if (showCloud && accountController.isLoggedIn) {
-                        accountController.loadCloudPlaylists();
-                      }
-                    },
+              Row(
+                children: [
+                  Expanded(
+                    child: SegmentedButton<int>(
+                      segments: [
+                        const ButtonSegment(value: 0, label: Text('本地收藏')),
+                        if (accountController != null)
+                          const ButtonSegment(value: 2, label: Text('云端收藏')),
+                      ],
+                      selected: {showCloudPlaylists ? 2 : 0},
+                      onSelectionChanged: (selection) {
+                        final showCloud = selection.first == 2;
+                        c.setShowPersonalReviews(false);
+                        accountController?.setShowCloudPlaylists(showCloud);
+                        if (showCloud &&
+                            accountController?.isLoggedIn == true) {
+                          accountController!.loadCloudPlaylists();
+                        }
+                      },
+                    ),
                   ),
-                ),
-              if (!showCloudPlaylists && c.error != null)
+                  const SizedBox(width: 8),
+                  IconButton.filledTonal(
+                    key: const ValueKey('saved-reviews-shortcut'),
+                    tooltip: '我的评价',
+                    onPressed: () {
+                      c.setShowPersonalReviews(true);
+                      accountController?.setShowCloudPlaylists(false);
+                    },
+                    style: IconButton.styleFrom(
+                      fixedSize: const Size.square(44),
+                      padding: EdgeInsets.zero,
+                      shape: const CircleBorder(),
+                    ),
+                    icon: const Text('评'),
+                  ),
+                ],
+              ),
+              if (!showCloudPlaylists &&
+                  !showPersonalReviews &&
+                  c.error != null)
                 MaterialBanner(
                   content: Text(c.error!),
                   actions: [
                     TextButton(onPressed: c.load, child: const Text('重试')),
                   ],
                 ),
-              if (!showCloudPlaylists)
+              if (!showCloudPlaylists && !showPersonalReviews)
                 Padding(
                   padding: const EdgeInsets.only(bottom: 8),
                   child: DropdownButtonFormField<String?>(
@@ -198,7 +240,7 @@ class SavedScreen extends StatelessWidget {
                     onChanged: c.isLoading ? null : c.selectSavedSource,
                   ),
                 ),
-              if (!showCloudPlaylists)
+              if (!showCloudPlaylists && !showPersonalReviews)
                 Row(
                   children: [
                     Expanded(
@@ -308,20 +350,31 @@ class SavedScreen extends StatelessWidget {
                             'cloud-playlist-${accountController.selectedCloudPlaylistId}',
                           ),
                           initialValue:
-                              accountController.cloudPlaylists.any(
-                                (playlist) =>
-                                    playlist.id ==
-                                    accountController.selectedCloudPlaylistId,
-                              )
+                              accountController.isOfficialFavouritesSelected ||
+                                  accountController.cloudPlaylists.any(
+                                    (playlist) =>
+                                        playlist.id ==
+                                        accountController
+                                            .selectedCloudPlaylistId,
+                                  )
                               ? accountController.selectedCloudPlaylistId
                               : null,
                           isExpanded: true,
                           decoration: const InputDecoration(
-                            labelText: 'ASMR.ONE 云端歌单',
+                            labelText: 'ASMR.ONE 收藏夹与歌单',
                             isDense: true,
                             border: OutlineInputBorder(),
                           ),
                           items: [
+                            DropdownMenuItem(
+                              value: AsmrOneAccountController
+                                  .officialFavouritesFolderId,
+                              child: Text(
+                                '我的收藏（${accountController.cloudPlaylistWorks.length}）',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
                             for (final playlist
                                 in accountController.cloudPlaylists)
                               DropdownMenuItem(
@@ -439,8 +492,9 @@ class SavedScreen extends StatelessWidget {
                     ],
                   ),
                 ),
-              if (!showCloudPlaylists) const SizedBox(height: 4),
-              if (!showCloudPlaylists)
+              if (!showCloudPlaylists && !showPersonalReviews)
+                const SizedBox(height: 4),
+              if (!showCloudPlaylists && !showPersonalReviews)
                 Row(
                   children: [
                     Expanded(
@@ -514,7 +568,9 @@ class SavedScreen extends StatelessWidget {
                     ),
                   ],
                 ),
-              if (!showCloudPlaylists && c.isLoading && c.saved.isNotEmpty)
+              if (!showCloudPlaylists &&
+                  c.isLoading &&
+                  (showPersonalReviews ? c.reviewed : c.saved).isNotEmpty)
                 const LinearProgressIndicator(minHeight: 2),
               if (showCloudPlaylists &&
                   accountController != null &&
@@ -532,19 +588,21 @@ class SavedScreen extends StatelessWidget {
                         visible: visible,
                         categoryColorKeys: categoryColorKeys,
                         minimumCardWidth: minimumCardWidth.toDouble(),
-                        useListLayout: useListLayout,
                         colorCardsByAge: colorCardsByAge,
                         visibleWorks: visibleCloudWorks,
                       )
                     : c.isLoading && c.saved.isEmpty
                     ? const Center(child: CircularProgressIndicator())
-                    : visibleSaved.isEmpty
+                    : (showPersonalReviews ? visibleReviewed : visibleSaved)
+                          .isEmpty
                     ? Center(
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             Text(
-                              c.saved.isNotEmpty
+                              showPersonalReviews
+                                  ? '还没有个人评价。'
+                                  : c.saved.isNotEmpty
                                   ? '没有符合关键词筛选的作品。'
                                   : c.savedListeningState == null &&
                                         c.selectedSavedCollectionId == null
@@ -571,6 +629,9 @@ class SavedScreen extends StatelessWidget {
                         onRefresh: c.load,
                         child: LayoutBuilder(
                           builder: (context, constraints) {
+                            final displayedLocalWorks = showPersonalReviews
+                                ? visibleReviewed
+                                : visibleSaved;
                             return CustomScrollView(
                               physics: const AlwaysScrollableScrollPhysics(),
                               slivers: [
@@ -580,15 +641,13 @@ class SavedScreen extends StatelessWidget {
                                     bottom: 8,
                                   ),
                                   sliver: WorkCardGridSliver(
-                                    columnCount: useListLayout
-                                        ? 1
-                                        : workCardColumnCount(
-                                            constraints.maxWidth,
-                                            minimumCardWidth,
-                                          ),
-                                    itemCount: visibleSaved.length,
+                                    columnCount: workCardColumnCount(
+                                      constraints.maxWidth,
+                                      minimumCardWidth,
+                                    ),
+                                    itemCount: displayedLocalWorks.length,
                                     itemBuilder: (context, index) {
-                                      final work = visibleSaved[index];
+                                      final work = displayedLocalWorks[index];
                                       final sourceWork = _cardSource(work);
                                       return Column(
                                         mainAxisSize: MainAxisSize.min,
@@ -606,188 +665,254 @@ class SavedScreen extends StatelessWidget {
                                                     .cardValueColors ??
                                                 const {},
                                             colorCardsByAge: colorCardsByAge,
-                                            layoutMode: useListLayout
-                                                ? WorkCardLayoutMode.list
-                                                : WorkCardLayoutMode.grid,
                                             onTagTap: onTagTap,
-                                            onTap: () =>
-                                                Navigator.of(context).push(
-                                                  MaterialPageRoute<void>(
-                                                    builder: (_) =>
-                                                        WorkDetailScreen(
-                                                          work: work,
-                                                          repository: c.works,
-                                                          onChanged: c.load,
-                                                          playback: playback,
-                                                          mediaHeaders:
-                                                              mediaHeaders,
-                                                          subtitleLibrary:
-                                                              subtitleLibrary,
-                                                          account: account,
-                                                          favoriteSourceKey:
-                                                              _savedFavoriteSource(
-                                                                work,
-                                                                sourceWork
-                                                                    .sourceKey,
-                                                              ),
-                                                        ),
-                                                  ),
+                                            onTap: () => Navigator.of(context).push(
+                                              MaterialPageRoute<void>(
+                                                settings: const RouteSettings(
+                                                  name: workDetailRouteName,
                                                 ),
+                                                builder: (_) =>
+                                                    WorkDetailScreen(
+                                                      work: work,
+                                                      repository: c.works,
+                                                      onChanged: c.load,
+                                                      playback: playback,
+                                                      initialSourceKey:
+                                                          sourceWork.sourceKey,
+                                                      onLoadSourceTracks:
+                                                          onLoadSourceTracks,
+                                                      mediaHeaders:
+                                                          mediaHeaders,
+                                                      account: account,
+                                                      favoriteSourceKey:
+                                                          _savedFavoriteSource(
+                                                            work,
+                                                            sourceWork
+                                                                .sourceKey,
+                                                          ),
+                                                    ),
+                                              ),
+                                            ),
                                           ),
                                           Align(
                                             child: Row(
                                               mainAxisAlignment:
                                                   MainAxisAlignment.end,
                                               children: [
-                                                PopupMenuButton<ListeningState>(
-                                                  key: ValueKey(
-                                                    'saved-state-${work.rj}',
-                                                  ),
-                                                  tooltip: '更改聆听状态',
-                                                  onSelected: (state) async {
-                                                    await _runCollectionAction(
-                                                      context,
-                                                      () => c.setListeningState(
-                                                        work.rj,
-                                                        state,
-                                                      ),
-                                                    );
-                                                  },
-                                                  itemBuilder: (context) => [
-                                                    for (final state
-                                                        in ListeningState
-                                                            .values)
-                                                      PopupMenuItem(
-                                                        value: state,
-                                                        child: Row(
-                                                          children: [
-                                                            if (work.listeningState ==
-                                                                state)
-                                                              const Icon(
-                                                                Icons.check,
-                                                                size: 18,
-                                                              )
-                                                            else
-                                                              const SizedBox(
-                                                                width: 18,
-                                                              ),
-                                                            const SizedBox(
-                                                              width: 8,
+                                                if (showPersonalReviews) ...[
+                                                  if (work.personalRating !=
+                                                      null)
+                                                    Text(
+                                                      '${work.personalRating!.toStringAsFixed(1)} / 5',
+                                                      style: Theme.of(context)
+                                                          .textTheme
+                                                          .labelMedium,
+                                                    ),
+                                                  if (work
+                                                          .personalReview
+                                                          ?.isNotEmpty ==
+                                                      true)
+                                                    Expanded(
+                                                      child: Padding(
+                                                        padding:
+                                                            const EdgeInsetsDirectional.only(
+                                                              start: 8,
                                                             ),
-                                                            Text(state.label),
-                                                          ],
-                                                        ),
-                                                      ),
-                                                  ],
-                                                  child: Padding(
-                                                    padding:
-                                                        const EdgeInsetsDirectional.only(
-                                                          start: 8,
-                                                          end: 4,
-                                                        ),
-                                                    child: Row(
-                                                      mainAxisSize:
-                                                          MainAxisSize.min,
-                                                      children: [
-                                                        Text(
-                                                          work
-                                                              .listeningState
-                                                              .label,
-                                                          style:
-                                                              Theme.of(context)
-                                                                  .textTheme
-                                                                  .labelMedium,
-                                                        ),
-                                                        const Icon(
-                                                          Icons.arrow_drop_down,
-                                                        ),
-                                                      ],
-                                                    ),
-                                                  ),
-                                                ),
-                                                PopupMenuButton<int>(
-                                                  key: ValueKey(
-                                                    'saved-memberships-${work.rj}',
-                                                  ),
-                                                  tooltip: '加入或移出收藏分类',
-                                                  enabled: c
-                                                      .savedCollections
-                                                      .isNotEmpty,
-                                                  onSelected: (collectionId) async {
-                                                    final isMember =
-                                                        c
-                                                            .savedCollectionIds[work
-                                                                .rj]
-                                                            ?.contains(
-                                                              collectionId,
-                                                            ) ??
-                                                        false;
-                                                    await _runCollectionAction(
-                                                      context,
-                                                      () => c
-                                                          .setSavedCollectionMembership(
-                                                            collectionId,
-                                                            work.rj,
-                                                            !isMember,
-                                                          ),
-                                                    );
-                                                  },
-                                                  itemBuilder: (context) => [
-                                                    for (final collection
-                                                        in c.savedCollections)
-                                                      CheckedPopupMenuItem<int>(
-                                                        value: collection.id,
-                                                        checked:
-                                                            c
-                                                                .savedCollectionIds[work
-                                                                    .rj]
-                                                                ?.contains(
-                                                                  collection.id,
-                                                                ) ??
-                                                            false,
                                                         child: Text(
-                                                          '${collection.name}（${collection.workCount}）',
+                                                          work.personalReview!,
+                                                          maxLines: 2,
+                                                          overflow: TextOverflow
+                                                              .ellipsis,
                                                         ),
                                                       ),
-                                                  ],
-                                                  child: const Padding(
-                                                    padding:
-                                                        EdgeInsets.symmetric(
-                                                          horizontal: 8,
-                                                        ),
-                                                    child: Icon(
-                                                      Icons
-                                                          .folder_open_outlined,
-                                                      size: 20,
                                                     ),
+                                                ] else ...[
+                                                  PopupMenuButton<
+                                                    ListeningState
+                                                  >(
+                                                    key: ValueKey(
+                                                      'saved-state-${work.rj}',
+                                                    ),
+                                                    tooltip: '更改聆听状态',
+                                                    onSelected: (state) async {
+                                                      await _runCollectionAction(
+                                                        context,
+                                                        () =>
+                                                            c.setListeningState(
+                                                              work.rj,
+                                                              state,
+                                                            ),
+                                                      );
+                                                    },
+                                                    itemBuilder: (context) => [
+                                                      for (final state
+                                                          in ListeningState
+                                                              .values)
+                                                        PopupMenuItem(
+                                                          value: state,
+                                                          child: Row(
+                                                            children: [
+                                                              if (work.listeningState ==
+                                                                  state)
+                                                                const Icon(
+                                                                  Icons.check,
+                                                                  size: 18,
+                                                                )
+                                                              else
+                                                                const SizedBox(
+                                                                  width: 18,
+                                                                ),
+                                                              const SizedBox(
+                                                                width: 8,
+                                                              ),
+                                                              Text(state.label),
+                                                            ],
+                                                          ),
+                                                        ),
+                                                    ],
+                                                    child: Padding(
+                                                      padding:
+                                                          const EdgeInsetsDirectional.only(
+                                                            start: 8,
+                                                            end: 4,
+                                                          ),
+                                                      child: Row(
+                                                        mainAxisSize:
+                                                            MainAxisSize.min,
+                                                        children: [
+                                                          Text(
+                                                            work
+                                                                .listeningState
+                                                                .label,
+                                                            style:
+                                                                Theme.of(
+                                                                      context,
+                                                                    )
+                                                                    .textTheme
+                                                                    .labelMedium,
+                                                          ),
+                                                          const Icon(
+                                                            Icons
+                                                                .arrow_drop_down,
+                                                          ),
+                                                        ],
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  PopupMenuButton<int>(
+                                                    key: ValueKey(
+                                                      'saved-memberships-${work.rj}',
+                                                    ),
+                                                    tooltip: '加入或移出收藏分类',
+                                                    enabled: c
+                                                        .savedCollections
+                                                        .isNotEmpty,
+                                                    onSelected: (collectionId) async {
+                                                      final isMember =
+                                                          c
+                                                              .savedCollectionIds[work
+                                                                  .rj]
+                                                              ?.contains(
+                                                                collectionId,
+                                                              ) ??
+                                                          false;
+                                                      await _runCollectionAction(
+                                                        context,
+                                                        () => c
+                                                            .setSavedCollectionMembership(
+                                                              collectionId,
+                                                              work.rj,
+                                                              !isMember,
+                                                            ),
+                                                      );
+                                                    },
+                                                    itemBuilder: (context) => [
+                                                      for (final collection
+                                                          in c.savedCollections)
+                                                        CheckedPopupMenuItem<
+                                                          int
+                                                        >(
+                                                          value: collection.id,
+                                                          checked:
+                                                              c
+                                                                  .savedCollectionIds[work
+                                                                      .rj]
+                                                                  ?.contains(
+                                                                    collection
+                                                                        .id,
+                                                                  ) ??
+                                                              false,
+                                                          child: Text(
+                                                            '${collection.name}（${collection.workCount}）',
+                                                          ),
+                                                        ),
+                                                    ],
+                                                    child: const Padding(
+                                                      padding:
+                                                          EdgeInsets.symmetric(
+                                                            horizontal: 8,
+                                                          ),
+                                                      child: Icon(
+                                                        Icons
+                                                            .folder_open_outlined,
+                                                        size: 20,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  if (accountController !=
+                                                          null &&
+                                                      accountController
+                                                          .isLoggedIn)
+                                                    IconButton(
+                                                      key: ValueKey(
+                                                        'saved-cloud-playlists-${work.rj}',
+                                                      ),
+                                                      tooltip: '管理云端歌单',
+                                                      visualDensity:
+                                                          VisualDensity.compact,
+                                                      onPressed:
+                                                          accountController
+                                                                  .isLoadingCloudPlaylists ||
+                                                              accountController
+                                                                  .isLoadingCloudPlaylistWorks
+                                                          ? null
+                                                          : () => _editCloudPlaylistMembership(
+                                                              context,
+                                                              accountController,
+                                                              work.rj,
+                                                            ),
+                                                      icon: const Icon(
+                                                        Icons.playlist_add,
+                                                        size: 20,
+                                                      ),
+                                                    ),
+                                                ],
+                                                IconButton(
+                                                  key: ValueKey(
+                                                    'saved-review-${work.rj}',
+                                                  ),
+                                                  tooltip: '编辑个人评价',
+                                                  visualDensity:
+                                                      VisualDensity.compact,
+                                                  onPressed: () =>
+                                                      _editPersonalReview(
+                                                        context,
+                                                        c,
+                                                        work,
+                                                        accountController,
+                                                      ),
+                                                  icon: Icon(
+                                                    work.personalRating !=
+                                                                null ||
+                                                            work
+                                                                    .personalReview
+                                                                    ?.isNotEmpty ==
+                                                                true
+                                                        ? Icons.rate_review
+                                                        : Icons
+                                                              .rate_review_outlined,
                                                   ),
                                                 ),
-                                                if (accountController != null &&
-                                                    accountController
-                                                        .isLoggedIn)
-                                                  IconButton(
-                                                    key: ValueKey(
-                                                      'saved-cloud-playlists-${work.rj}',
-                                                    ),
-                                                    tooltip: '管理云端歌单',
-                                                    visualDensity:
-                                                        VisualDensity.compact,
-                                                    onPressed:
-                                                        accountController
-                                                                .isLoadingCloudPlaylists ||
-                                                            accountController
-                                                                .isLoadingCloudPlaylistWorks
-                                                        ? null
-                                                        : () => _editCloudPlaylistMembership(
-                                                            context,
-                                                            accountController,
-                                                            work.rj,
-                                                          ),
-                                                    icon: const Icon(
-                                                      Icons.playlist_add,
-                                                      size: 20,
-                                                    ),
-                                                  ),
                                               ],
                                             ),
                                           ),
@@ -798,7 +923,12 @@ class SavedScreen extends StatelessWidget {
                                 ),
                                 SliverToBoxAdapter(
                                   child: SizedBox(
-                                    height: miniPlayerInset(playback),
+                                    height: mainShellBottomInset(
+                                      playback,
+                                      safeAreaBottom: MediaQuery.paddingOf(
+                                        context,
+                                      ).bottom,
+                                    ),
                                   ),
                                 ),
                               ],
@@ -843,6 +973,105 @@ class SavedScreen extends StatelessWidget {
   String _favoriteSourceLabel(String sourceKey) =>
       sourceKey == 'asmr-one' ? 'ASMR.ONE 云端收藏' : sourceDisplayName(sourceKey);
 
+  Future<void> _editPersonalReview(
+    BuildContext context,
+    LibraryController library,
+    Work work,
+    AsmrOneAccountController? account,
+  ) async {
+    final reviewText = TextEditingController(text: work.personalReview ?? '');
+    var hasRating = work.personalRating != null;
+    var rating = work.personalRating ?? 2.5;
+    try {
+      final result = await showDialog<({double? rating, String reviewText})>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: const Text('个人评价'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  CheckboxListTile(
+                    key: const ValueKey('personal-review-has-rating'),
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('添加评分'),
+                    value: hasRating,
+                    onChanged: (value) =>
+                        setDialogState(() => hasRating = value ?? false),
+                  ),
+                  Slider(
+                    key: const ValueKey('personal-review-rating'),
+                    value: rating,
+                    min: 0,
+                    max: 5,
+                    divisions: 10,
+                    label: rating.toStringAsFixed(1),
+                    onChanged: hasRating
+                        ? (value) => setDialogState(() => rating = value)
+                        : null,
+                  ),
+                  TextField(
+                    key: const ValueKey('personal-review-text'),
+                    controller: reviewText,
+                    minLines: 3,
+                    maxLines: 6,
+                    maxLength: 2000,
+                    decoration: const InputDecoration(
+                      labelText: '短评',
+                      alignLabelWithHint: true,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                key: const ValueKey('personal-review-save'),
+                onPressed: () => Navigator.pop(dialogContext, (
+                  rating: hasRating ? rating : null,
+                  reviewText: reviewText.text.trim(),
+                )),
+                child: const Text('保存'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (result == null || !context.mounted) return;
+      var cloudSynced = false;
+      if (account?.isLoggedIn == true) {
+        cloudSynced = await account!.setPersonalReview(
+          work.rj,
+          rating: result.rating,
+          reviewText: result.reviewText,
+        );
+        await library.reloadSaved();
+      } else {
+        await library.setPersonalReview(
+          work.rj,
+          rating: result.rating,
+          reviewText: result.reviewText,
+        );
+      }
+      if (context.mounted && account?.isLoggedIn == true && !cloudSynced) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('评价已保存在本地，云端暂未同步')));
+      }
+    } catch (error) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('保存个人评价失败：$error')));
+    } finally {
+      reviewText.dispose();
+    }
+  }
+
   AsmrOnePlaylist? _selectedCloudPlaylist(AsmrOneAccountController account) {
     for (final playlist in account.cloudPlaylists) {
       if (playlist.id == account.selectedCloudPlaylistId) return playlist;
@@ -858,12 +1087,11 @@ class SavedScreen extends StatelessWidget {
     required Set<CardTagCategory> visible,
     required Map<CardTagCategory, String> categoryColorKeys,
     required double minimumCardWidth,
-    required bool useListLayout,
     required bool colorCardsByAge,
     required List<Work> visibleWorks,
   }) {
     if (account == null) {
-      return const Center(child: Text('账号歌单暂不可用'));
+      return const Center(child: Text('云端收藏暂不可用'));
     }
     if (!account.isLoggedIn) {
       return const Center(child: Text('登录 ASMR.ONE 后可查看账号云端歌单。'));
@@ -885,13 +1113,15 @@ class SavedScreen extends StatelessWidget {
         ),
       );
     }
-    if (account.cloudPlaylists.isEmpty) {
-      return const Center(child: Text('账号中还没有云端歌单。'));
+    if (account.cloudPlaylists.isEmpty &&
+        !account.isOfficialFavouritesSelected) {
+      return const Center(child: Text('账号中还没有云端收藏或歌单。'));
     }
     final selectedPlaylist = _selectedCloudPlaylist(account);
     final canRemoveWorksFromSelectedPlaylist =
-        selectedPlaylist != null &&
-        account.canAddWorksToCloudPlaylist(selectedPlaylist);
+        account.isOfficialFavouritesSelected ||
+        (selectedPlaylist != null &&
+            account.canAddWorksToCloudPlaylist(selectedPlaylist));
     if (account.isLoadingCloudPlaylistWorks &&
         account.cloudPlaylistWorks.isEmpty) {
       return const Center(child: CircularProgressIndicator());
@@ -916,25 +1146,35 @@ class SavedScreen extends StatelessWidget {
                   ),
                 ),
               if (account.cloudPlaylistWorks.isEmpty)
-                const SliverFillRemaining(
+                SliverFillRemaining(
                   hasScrollBody: false,
-                  child: Center(child: Text('这个云端歌单还没有作品。')),
+                  child: Center(
+                    child: Text(
+                      account.isOfficialFavouritesSelected
+                          ? '官方收藏夹还没有作品。'
+                          : '这个云端歌单还没有作品。',
+                    ),
+                  ),
                 )
               else if (visibleWorks.isEmpty)
-                const SliverFillRemaining(
+                SliverFillRemaining(
                   hasScrollBody: false,
-                  child: Center(child: Text('这个云端歌单没有符合关键词筛选的作品。')),
+                  child: Center(
+                    child: Text(
+                      account.isOfficialFavouritesSelected
+                          ? '官方收藏夹没有符合关键词筛选的作品。'
+                          : '这个云端歌单没有符合关键词筛选的作品。',
+                    ),
+                  ),
                 )
               else
                 SliverPadding(
                   padding: const EdgeInsets.only(top: 4, bottom: 8),
                   sliver: WorkCardGridSliver(
-                    columnCount: useListLayout
-                        ? 1
-                        : workCardColumnCount(
-                            constraints.maxWidth,
-                            minimumCardWidth.round(),
-                          ),
+                    columnCount: workCardColumnCount(
+                      constraints.maxWidth,
+                      minimumCardWidth.round(),
+                    ),
                     itemCount: visibleWorks.length,
                     itemBuilder: (context, index) {
                       final work = visibleWorks[index];
@@ -956,9 +1196,6 @@ class SavedScreen extends StatelessWidget {
                             valueColorKeys:
                                 settings?.settings.cardValueColors ?? const {},
                             colorCardsByAge: colorCardsByAge,
-                            layoutMode: useListLayout
-                                ? WorkCardLayoutMode.list
-                                : WorkCardLayoutMode.grid,
                             onTagTap: onTagTap,
                             onTap: () async {
                               try {
@@ -967,13 +1204,17 @@ class SavedScreen extends StatelessWidget {
                                 if (!context.mounted) return;
                                 await Navigator.of(context).push(
                                   MaterialPageRoute<void>(
+                                    settings: const RouteSettings(
+                                      name: workDetailRouteName,
+                                    ),
                                     builder: (_) => WorkDetailScreen(
                                       work: detailWork,
                                       repository: library.works,
                                       onChanged: library.load,
                                       playback: playback,
+                                      initialSourceKey: 'asmr-one',
+                                      onLoadSourceTracks: onLoadSourceTracks,
                                       mediaHeaders: mediaHeaders,
-                                      subtitleLibrary: subtitleLibrary,
                                       account: account,
                                       favoriteSourceKey: 'asmr-one',
                                     ),
@@ -996,30 +1237,44 @@ class SavedScreen extends StatelessWidget {
                                   key: ValueKey(
                                     'cloud-playlist-remove-${work.rj}',
                                   ),
-                                  tooltip: '从当前云歌单移除',
+                                  tooltip: account.isOfficialFavouritesSelected
+                                      ? '从官方收藏移除'
+                                      : '从当前云歌单移除',
                                   onPressed:
                                       account.isLoadingCloudPlaylistWorks ||
                                           !canRemoveWorksFromSelectedPlaylist
                                       ? null
                                       : () async {
                                           try {
-                                            await account
-                                                .setCloudPlaylistMembership(
-                                                  playlistId: account
-                                                      .selectedCloudPlaylistId!,
-                                                  rj: work.rj,
-                                                  isMember: false,
-                                                  currentMembership: true,
-                                                );
+                                            if (account
+                                                .isOfficialFavouritesSelected) {
+                                              if (!await account
+                                                  .setAsmrOneOfficialFavourite(
+                                                    work.rj,
+                                                    false,
+                                                  )) {
+                                                throw StateError('官方收藏同步失败');
+                                              }
+                                            } else {
+                                              await account
+                                                  .setCloudPlaylistMembership(
+                                                    playlistId: account
+                                                        .selectedCloudPlaylistId!,
+                                                    rj: work.rj,
+                                                    isMember: false,
+                                                    currentMembership: true,
+                                                  );
+                                            }
                                           } catch (error) {
                                             if (!context.mounted) return;
-                                            ScaffoldMessenger.of(
-                                              context,
-                                            ).showSnackBar(
-                                              SnackBar(
-                                                content: Text('移出云歌单失败：$error'),
-                                              ),
-                                            );
+                                            ScaffoldMessenger.of(context)
+                                                .showSnackBar(
+                                                  SnackBar(
+                                                    content: Text(
+                                                      '移出云端收藏失败：$error',
+                                                    ),
+                                                  ),
+                                                );
                                           }
                                         },
                                   icon: const Icon(Icons.playlist_remove),
@@ -1064,7 +1319,12 @@ class SavedScreen extends StatelessWidget {
                   ),
                 ),
               SliverToBoxAdapter(
-                child: SizedBox(height: miniPlayerInset(playback)),
+                child: SizedBox(
+                  height: mainShellBottomInset(
+                    playback,
+                    safeAreaBottom: MediaQuery.paddingOf(context).bottom,
+                  ),
+                ),
               ),
             ],
           );

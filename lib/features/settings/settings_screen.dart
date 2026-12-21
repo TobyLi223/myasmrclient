@@ -1,10 +1,11 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../../data/local/local_subtitle_library.dart';
+import '../../app/developer_log.dart';
 import '../../domain/card_tag_category.dart';
 import '../account/asmr_one_account_controller.dart';
 import '../account/asmr_one_account_screen.dart';
-import 'subtitle_archive_picker.dart';
+import '../player/player_layout.dart';
+import 'developer_logs_screen.dart';
 import 'app_settings_controller.dart';
 
 class SettingsScreen extends StatelessWidget {
@@ -13,13 +14,13 @@ class SettingsScreen extends StatelessWidget {
     this.account,
     required this.defaultDiscoverySource,
     this.controller,
-    this.subtitleLibrary,
+    this.developerLogs,
   });
 
   final AsmrOneAccountController? account;
   final String defaultDiscoverySource;
   final AppSettingsController? controller;
-  final LocalSubtitleLibrary? subtitleLibrary;
+  final DeveloperLogService? developerLogs;
 
   @override
   Widget build(BuildContext context) {
@@ -33,7 +34,16 @@ class SettingsScreen extends StatelessWidget {
           : Listenable.merge(listenables),
       builder: (context, _) => ListView(
         key: const ValueKey('settings-list'),
-        padding: const EdgeInsets.fromLTRB(24, 24, 24, 16),
+        padding: EdgeInsets.fromLTRB(
+          24,
+          MediaQuery.paddingOf(context).top + 24,
+          24,
+          16 +
+              mainShellBottomInset(
+                null,
+                safeAreaBottom: MediaQuery.paddingOf(context).bottom,
+              ),
+        ),
         children: [
           Text('设置', style: Theme.of(context).textTheme.labelMedium),
           const SizedBox(height: 24),
@@ -55,6 +65,7 @@ class SettingsScreen extends StatelessWidget {
                   ? null
                   : () => showModalBottomSheet<void>(
                       context: context,
+                      useRootNavigator: true,
                       isScrollControlled: true,
                       builder: (_) =>
                           AsmrOneAccountScreen(controller: account!),
@@ -108,15 +119,6 @@ class SettingsScreen extends StatelessWidget {
                   ? null
                   : () => _openCardMetadataSettings(context, controller!),
             ),
-          ),
-          SwitchListTile(
-            key: const ValueKey('settings-list-layout'),
-            contentPadding: EdgeInsets.zero,
-            secondary: const Icon(Icons.view_agenda_outlined),
-            title: const Text('列表式作品卡片'),
-            subtitle: const Text('关闭时使用网格卡片；首页和收藏共用此设置'),
-            value: controller?.settings.useListLayout ?? false,
-            onChanged: controller == null ? null : controller!.setUseListLayout,
           ),
           SwitchListTile(
             key: const ValueKey('settings-weekly-popular'),
@@ -272,22 +274,6 @@ class SettingsScreen extends StatelessWidget {
                     if (value != null) controller!.setPlaybackQuality(value);
                   },
           ),
-          DropdownButtonFormField<String>(
-            key: ValueKey(
-              'settings-player-style-${controller?.settings.playerStyle ?? 'new'}',
-            ),
-            initialValue: controller?.settings.playerStyle ?? 'new',
-            decoration: const InputDecoration(labelText: '播放器样式'),
-            items: const [
-              DropdownMenuItem(value: 'new', child: Text('新版')),
-              DropdownMenuItem(value: 'compact', child: Text('精简')),
-            ],
-            onChanged: controller == null
-                ? null
-                : (value) {
-                    if (value != null) controller!.setPlayerStyle(value);
-                  },
-          ),
           SwitchListTile(
             key: const ValueKey('settings-smart-path'),
             contentPadding: EdgeInsets.zero,
@@ -393,27 +379,6 @@ class SettingsScreen extends StatelessWidget {
             value: controller?.settings.showSubtitles ?? false,
             onChanged: controller?.setShowSubtitles,
           ),
-          SwitchListTile(
-            key: const ValueKey('settings-subtitle-search'),
-            contentPadding: EdgeInsets.zero,
-            secondary: const Icon(Icons.manage_search_outlined),
-            title: const Text('搜索字幕内容'),
-            subtitle: const Text('搜索已导入字幕包的正文'),
-            value: controller?.settings.subtitleBodySearchEnabled ?? false,
-            onChanged: controller?.setSubtitleBodySearchEnabled,
-          ),
-          Card(
-            child: ListTile(
-              key: const ValueKey('settings-import-subtitles'),
-              leading: const Icon(Icons.archive_outlined),
-              title: const Text('本地字幕包'),
-              subtitle: const Text('导入 ZIP 字幕包，用于正文搜索和播放自动加载'),
-              trailing: const Icon(Icons.upload_file_outlined),
-              onTap: subtitleLibrary == null
-                  ? null
-                  : () => _importSubtitleArchive(context, subtitleLibrary!),
-            ),
-          ),
           const SizedBox(height: 24),
           Text('作品来源', style: Theme.of(context).textTheme.titleMedium),
           const ListTile(
@@ -428,6 +393,21 @@ class SettingsScreen extends StatelessWidget {
           ),
           const SizedBox(height: 16),
           const Divider(),
+          ListTile(
+            key: const ValueKey('settings-developer-logs'),
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.terminal_outlined),
+            title: const Text('开发者日志'),
+            subtitle: const Text('查看应用运行记录与错误'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: developerLogs == null
+                ? null
+                : () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => DeveloperLogsScreen(logs: developerLogs!),
+                    ),
+                  ),
+          ),
           const ListTile(
             contentPadding: EdgeInsets.zero,
             leading: Icon(Icons.info_outline),
@@ -451,28 +431,6 @@ class SettingsScreen extends StatelessWidget {
     if (result != null) await settings.setGlobalFilterText(result);
   }
 
-  Future<void> _importSubtitleArchive(
-    BuildContext context,
-    LocalSubtitleLibrary library,
-  ) async {
-    try {
-      final selected = await pickSubtitleArchive();
-      if (selected == null) return;
-      final count = await library.importZip(
-        selected.bytes,
-        archiveName: selected.name,
-      );
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已从 ${selected.name} 导入 $count 个字幕文件')),
-      );
-    } catch (error) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('字幕导入失败：$error')));
-    }
-  }
-
   Future<void> _openCardMetadataSettings(
     BuildContext context,
     AppSettingsController settings,
@@ -491,6 +449,7 @@ class SettingsScreen extends StatelessWidget {
     );
     await showModalBottomSheet<void>(
       context: context,
+      useRootNavigator: true,
       isScrollControlled: true,
       showDragHandle: true,
       builder: (sheetContext) => StatefulBuilder(

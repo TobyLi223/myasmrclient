@@ -85,7 +85,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: Text(widget.track.title)),
     body: Padding(
-      padding: EdgeInsets.only(bottom: miniPlayerInset(widget.playback)),
+      padding: EdgeInsets.only(
+        bottom:
+            miniPlayerInset(widget.playback) +
+            MediaQuery.paddingOf(context).bottom,
+      ),
       child: ColoredBox(
         color: Colors.black,
         child: Center(
