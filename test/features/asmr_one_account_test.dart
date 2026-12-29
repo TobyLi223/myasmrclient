@@ -4,6 +4,7 @@ import 'package:asmr_client/data/local/account_session_store.dart';
 import 'package:asmr_client/data/local/app_database.dart';
 import 'package:asmr_client/data/local/work_repository.dart';
 import 'package:asmr_client/data/remote/asmr_one_repository.dart';
+import 'package:asmr_client/domain/catalog_term.dart';
 import 'package:asmr_client/domain/source_work.dart';
 import 'package:asmr_client/features/account/asmr_one_account_controller.dart';
 import 'package:asmr_client/features/account/asmr_one_account_screen.dart';
@@ -95,6 +96,100 @@ void main() {
     expect(store.value, 'secure-token');
     expect(find.text('已登录：listener'), findsOneWidget);
     expect(find.byKey(const ValueKey('asmr-one-sync')), findsOneWidget);
+    account.dispose();
+  });
+
+  test('startup automatically syncs the three local term catalogs', () async {
+    final store = _MemoryTokenStore();
+    final requests = <http.Request>[];
+    final account = AsmrOneAccountController(
+      repository: AsmrOneRepository(
+        baseUri: Uri.parse('https://api.test'),
+        client: MockClient((request) async {
+          requests.add(request);
+          if (request.method == 'POST' && request.url.path == '/api/auth/me') {
+            return http.Response(
+              jsonEncode({
+                'token': 'guest-token',
+                'user': {'name': 'guest'},
+              }),
+              200,
+            );
+          }
+          final body = switch (request.url.path) {
+            '/api/tags' => [
+              {
+                'id': 509,
+                'name': '3D作品',
+                'i18n': {
+                  'en-us': {'name': '3D Works'},
+                  'ja-jp': {'name': '3D作品'},
+                  'zh-cn': {'name': '3D作品'},
+                },
+              },
+            ],
+            '/api/circles' => [
+              {'id': 37739, 'name': '072LABO', 'i18n': {}},
+            ],
+            '/api/vas' => [
+              {'id': 'voice-id', 'name': '夜見ねむ', 'i18n': {}},
+            ],
+            _ => throw StateError('Unexpected path ${request.url.path}'),
+          };
+          return http.Response.bytes(utf8.encode(jsonEncode(body)), 200);
+        }),
+      ),
+      sessionStore: store,
+      works: works,
+      database: database,
+      autoSyncCatalogTerms: true,
+    );
+
+    await account.loadSession();
+    await account.syncCatalogTerms();
+
+    expect(store.value, isNull);
+    expect(requests.map((request) => request.url.path).toSet(), {
+      '/api/auth/me',
+      '/api/tags',
+      '/api/circles',
+      '/api/vas',
+    });
+    expect(
+      await works.suggestCatalogTerms(
+        sourceKey: 'asmr-one',
+        kind: CatalogTermKind.tag,
+        query: 'works',
+      ),
+      ['3D Works'],
+    );
+    final requestCount = requests.length;
+    await account.syncCatalogTerms();
+    expect(requests, hasLength(requestCount));
+    account.dispose();
+  });
+
+  testWidgets('account fields expose Android autofill hints', (tester) async {
+    final account = controller(
+      repository: AsmrOneRepository(
+        baseUri: Uri.parse('https://api.test'),
+        client: MockClient((_) async => http.Response('{}', 200)),
+      ),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: AsmrOneAccountScreen(controller: account)),
+      ),
+    );
+
+    final nameField = tester.widget<TextField>(
+      find.byKey(const ValueKey('asmr-one-name')),
+    );
+    final passwordField = tester.widget<TextField>(
+      find.byKey(const ValueKey('asmr-one-password')),
+    );
+    expect(nameField.autofillHints, contains(AutofillHints.username));
+    expect(passwordField.autofillHints, contains(AutofillHints.password));
     account.dispose();
   });
 
@@ -344,43 +439,40 @@ void main() {
     },
   );
 
-  test(
-    'ASMR.ONE favorite writes marked progress for the official review collection',
-    () async {
-      final requests = <http.Request>[];
-      final account = controller(
-        repository: AsmrOneRepository(
-          baseUri: Uri.parse('https://api.test'),
-          client: MockClient((request) async {
-            requests.add(request);
-            return http.Response('{}', 200);
-          }),
-        ),
-      )..token = 'session-token';
-      await works.upsertSourceWork(
-        const SourceWork(
-          sourceKey: 'asmr-one',
-          sourceId: '27',
-          rj: 'RJ001237',
-          title: 'Cloud favourite',
-        ),
-      );
+  test('ASMR.ONE favorite writes marked progress for the official review collection', () async {
+    final requests = <http.Request>[];
+    final account = controller(
+      repository: AsmrOneRepository(
+        baseUri: Uri.parse('https://api.test'),
+        client: MockClient((request) async {
+          requests.add(request);
+          return http.Response('{}', 200);
+        }),
+      ),
+    )..token = 'session-token';
+    await works.upsertSourceWork(
+      const SourceWork(
+        sourceKey: 'asmr-one',
+        sourceId: '27',
+        rj: 'RJ001237',
+        title: 'Cloud favourite',
+      ),
+    );
 
-      expect(await account.setAsmrOneFavorite('RJ001237', true), isTrue);
-      expect(requests.map((request) => request.url.path), ['/api/review']);
-      expect(requests.single.method, 'PUT');
-      expect(jsonDecode(requests.single.body), {
-        'work_id': 27,
-        'progress': 'marked',
-      });
-      expect(
-        (await works.getWork('RJ001237'))!.localFavoriteSources,
-        contains('local'),
-      );
-      expect(account.hasOfficialFavourite('RJ001237'), isTrue);
-      account.dispose();
-    },
-  );
+    expect(await account.setAsmrOneFavorite('RJ001237', true), isTrue);
+    expect(requests.map((request) => request.url.path), ['/api/review']);
+    expect(requests.single.method, 'PUT');
+    expect(jsonDecode(requests.single.body), {
+      'work_id': 27,
+      'progress': 'marked',
+    });
+    expect(
+      (await works.getWork('RJ001237'))!.localFavoriteSources,
+      contains('local'),
+    );
+    expect(account.hasOfficialFavourite('RJ001237'), isTrue);
+    account.dispose();
+  });
 
   test(
     'official favourite can be removed without removing local favorite',

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:asmr_client/domain/card_tag_category.dart';
@@ -64,6 +65,37 @@ void main() {
         'https://pic.weeabo0.xyz/sample.jpg',
       );
       expect(results.items.single.pageUrl, 'https://japaneseasmr.com/150207/');
+    });
+
+    test('preserves edition identities for card switching metadata', () {
+      final work = const EaraParser()
+          .parseSearch('''
+            {
+              "items": [{
+                "id": 1717220,
+                "rj": "RJ01717220",
+                "title": "Translated Eara work",
+                "translation_info": {"is_original": false, "lang": "zh-CN"},
+                "other_language_editions_in_db": [
+                  {
+                    "id": 1717221,
+                    "source_id": "RJ01717221",
+                    "lang": "JPN",
+                    "title": "Original Eara title"
+                  }
+                ]
+              }]
+            }
+          ''')
+          .items
+          .single;
+
+      final metadata = WorkCardMetadata.fromSourceWork(work);
+
+      expect(metadata.currentLanguage, 'zh-CN');
+      expect(metadata.relatedEditions, hasLength(1));
+      expect(metadata.relatedEditions.single.sourceId, '1717221');
+      expect(metadata.relatedEditions.single.workNo, 'RJ01717221');
     });
 
     test('resolves relative covers against Eara, not the page URL', () {
@@ -251,6 +283,45 @@ void main() {
       expect(nodes.last.streamUrl, 'https://media.test/voice.mp3');
     });
 
+    test('keeps repeated directory-local track ids globally unique', () {
+      final nodes = const EaraParser().parseTracks('''
+        [
+          {
+            "id":"folder-a",
+            "type":"folder",
+            "title":"Folder A",
+            "children":[{"id":"voice","type":"folder","title":"Voice","children":[{"id":"part","type":"audio","title":"Part"}]}]
+          },
+          {
+            "id":"folder-b",
+            "type":"folder",
+            "title":"Folder B",
+            "children":[{"id":"voice","type":"folder","title":"Voice","children":[{"id":"part","type":"audio","title":"Part"}]}]
+          }
+        ]
+      ''');
+
+      expect(
+        nodes.map((node) => node.trackKey).toSet(),
+        hasLength(nodes.length),
+      );
+      final voiceFolders = nodes
+          .where((node) => node.title == 'Voice')
+          .toList();
+      expect(voiceFolders, hasLength(2));
+      final firstVoice = voiceFolders[0];
+      final secondVoice = voiceFolders[1];
+      expect(firstVoice.trackKey, isNot(secondVoice.trackKey));
+      expect(
+        nodes.where((node) => node.parentKey == firstVoice.trackKey),
+        hasLength(1),
+      );
+      expect(
+        nodes.where((node) => node.parentKey == secondVoice.trackKey),
+        hasLength(1),
+      );
+    });
+
     test('resolves the final Eara HLS chapter end from its VOD playlist', () async {
       final requests = <http.Request>[];
       final client = MockClient((request) async {
@@ -378,6 +449,77 @@ void main() {
       );
       expect(page.items.last.pageUrl, isNull);
       expect(page.items.last.coverUrl, isNull);
+    });
+
+    test('loads similar works from the Eara recommendation service', () async {
+      late http.Request sent;
+      final repository = EaraRepository(
+        backendBaseUri: Uri.parse('https://earaasmr.com'),
+        client: MockClient((request) async {
+          sent = request;
+          return http.Response(
+            jsonEncode({
+              'items': [
+                {
+                  'rj': 'RJ00123456',
+                  'title': 'Similar work',
+                  'cvs': ['Voice One', 'Voice Two'],
+                  'tags': ['Whispers', 'Sleep'],
+                  'mainCoverUrl':
+                      'https://pic.weeabo0.xyz/RJ00123456_img_main.jpg',
+                },
+                {'rj': 'invalid', 'title': 'Bad work'},
+              ],
+              'matchedSeedRjs': ['RJ00000042'],
+              'limit': 12,
+            }),
+            200,
+          );
+        }),
+      );
+
+      final page = await repository.recommendations(
+        seedRj: 'rj00000042',
+        circle: 'Sample Circle',
+        voiceActors: const ['Voice One'],
+        tags: const ['Whispers', 'Sleep'],
+      );
+
+      expect(sent.method, 'POST');
+      expect(
+        sent.url,
+        Uri.parse('https://earaasmr.com/api/asmr-one/recommendations'),
+      );
+      expect(sent.headers['x-listen-together-app'], 'asmr-client');
+      expect(sent.headers['user-agent'], startsWith('asmr-client'));
+      expect(sent.headers['x-listen-together-client-session-id'], isNotEmpty);
+      expect(
+        sent.headers['x-listen-together-device-fingerprint'],
+        hasLength(64),
+      );
+      expect(jsonDecode(sent.body), {
+        'seedRjs': ['RJ00000042'],
+        'seedFeatures': [
+          {
+            'rj': 'RJ00000042',
+            'circle': 'Sample Circle',
+            'cvs': ['Voice One'],
+            'tags': ['Whispers', 'Sleep'],
+          },
+        ],
+        'excludeRjs': ['RJ00000042'],
+        'limit': 12,
+      });
+      expect(page.items, hasLength(1));
+      expect(page.items.single.sourceKey, 'eara');
+      expect(page.items.single.sourceId, 'RJ00123456');
+      expect(page.items.single.rj, 'RJ00123456');
+      expect(page.items.single.title, 'Similar work');
+      expect(page.items.single.tags, ['Whispers', 'Sleep']);
+      expect(
+        page.items.single.coverUrl,
+        'https://pic.weeabo0.xyz/RJ00123456_img_main.jpg',
+      );
     });
 
     test('looks up uppercase RJ and flattens nested tracks preserving unknown nodes', () async {

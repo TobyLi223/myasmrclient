@@ -161,9 +161,18 @@ void main() {
     await pumpDetail(tester, preference, bucket: bucket);
     expect(find.text('voice.mp3'), findsOneWidget);
 
+    await tester.scrollUntilVisible(find.text('Sound Effects'), 120);
+    await tester.ensureVisible(find.text('Sound Effects'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Sound Effects'));
     await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(find.text('Extras'), 120);
+    await tester.ensureVisible(find.text('Extras'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Extras'));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(find.text('Voice'), 120);
+    await tester.ensureVisible(find.text('Voice'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Voice'));
     await tester.pumpAndSettle();

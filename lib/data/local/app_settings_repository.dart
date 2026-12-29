@@ -4,18 +4,25 @@ import 'dart:math';
 import 'package:sqflite/sqflite.dart';
 
 import '../../domain/card_tag_category.dart';
+import '../../domain/japanese_asmr_entry.dart';
+import '../../domain/price_tag_color_scheme.dart';
 import 'app_database.dart';
 
 class AppSettings {
   const AppSettings({
+    this.cacheManagement = const CacheManagementSettings(),
     this.defaultSource = 'eara',
     this.themeMode = 'system',
     this.useDynamicColor = true,
     this.autoNext = true,
-    this.forwardSkipSeconds = 30,
-    this.rewindSkipSeconds = 5,
+    this.forwardSkipSeconds = 15,
+    this.rewindSkipSeconds = 15,
+    this.playbackSpeed = 1.0,
+    this.volumeMultiplier = 1.0,
+    this.reverseChannels = false,
+    this.mergeChannels = false,
     this.keepScreenOnWhilePlaying = false,
-    this.showSubtitles = false,
+    this.ignoreAudioFocus = false,
     this.contentLanguage = 'all',
     this.defaultCloudPlaylistId,
     this.showWeeklyPopular = true,
@@ -26,7 +33,6 @@ class AppSettings {
     this.sourceServer = 'api.asmr.one',
     this.preferEffectsFolder = false,
     this.preferredAudioType = 'all',
-    this.burnInProtection = true,
     this.recommenderUuid = '',
     this.cardTagOrder = CardTagCategory.defaults,
     this.cardTagColors = const {},
@@ -35,6 +41,14 @@ class AppSettings {
     this.cardMinWidthLandscape = 360,
     this.showPopularShelf = true,
     this.colorCardsByAge = false,
+    this.priceTagColorScheme = PriceTagColorScheme.fiveAnchors,
+    this.autoTranslateCardTitles = false,
+    this.translationProvider = 'google',
+    this.translationTargetLanguage = 'zh-CN',
+    this.translationBingRegion = 'global',
+    this.translationLlmEndpoint = '',
+    this.translationLlmModel = '',
+    this.recentSearches = const [],
     this.visibleCardTags = const {
       CardTagCategory.tags,
       CardTagCategory.classification,
@@ -52,13 +66,18 @@ class AppSettings {
       CardTagCategory.userRating,
     },
   });
+  final CacheManagementSettings cacheManagement;
   final String defaultSource, themeMode;
   final bool useDynamicColor;
   final bool autoNext;
   final int forwardSkipSeconds;
   final int rewindSkipSeconds;
+  final double playbackSpeed;
+  final double volumeMultiplier;
+  final bool reverseChannels;
+  final bool mergeChannels;
   final bool keepScreenOnWhilePlaying;
-  final bool showSubtitles;
+  final bool ignoreAudioFocus;
   final String contentLanguage;
   final String? defaultCloudPlaylistId;
   final bool showWeeklyPopular;
@@ -69,7 +88,6 @@ class AppSettings {
   final String sourceServer;
   final bool preferEffectsFolder;
   final String preferredAudioType;
-  final bool burnInProtection;
   final String recommenderUuid;
   final List<CardTagCategory> cardTagOrder;
   final Set<CardTagCategory> visibleCardTags;
@@ -79,6 +97,198 @@ class AppSettings {
   final int cardMinWidthLandscape;
   final bool showPopularShelf;
   final bool colorCardsByAge;
+  final PriceTagColorScheme priceTagColorScheme;
+  final bool autoTranslateCardTitles;
+  final String translationProvider;
+  final String translationTargetLanguage;
+  final String translationBingRegion;
+  final String translationLlmEndpoint;
+  final String translationLlmModel;
+  final List<String> recentSearches;
+}
+
+class CacheManagementSettings {
+  const CacheManagementSettings({
+    this.imageCacheMegabytes = 64,
+    this.databaseCoverMegabytes = 16,
+    this.japanesePageEntries = 24,
+    this.japaneseDetailEntries = 48,
+    this.japanesePageMegabytes = 4,
+    this.japaneseDetailMegabytes = 6,
+    this.japaneseDirectoryMegabytes = 1,
+    this.japaneseObservationEntries = 2048,
+    this.japaneseObservationKilobytes = 512,
+    this.syncRunsPerSource = 24,
+    this.audioIdleMinutes = 20,
+  });
+
+  final int imageCacheMegabytes;
+  final int databaseCoverMegabytes;
+  final int japanesePageEntries;
+  final int japaneseDetailEntries;
+  final int japanesePageMegabytes;
+  final int japaneseDetailMegabytes;
+  final int japaneseDirectoryMegabytes;
+  final int japaneseObservationEntries;
+  final int japaneseObservationKilobytes;
+  final int syncRunsPerSource;
+  final int audioIdleMinutes;
+
+  static const imageCacheChoices = [32, 64, 128, 256];
+  static const databaseCoverChoices = [8, 16, 32, 64];
+  static const japanesePageEntryChoices = [12, 24, 48, 96];
+  static const japaneseDetailEntryChoices = [24, 48, 96, 192];
+  static const japanesePageMegabyteChoices = [2, 4, 8, 16];
+  static const japaneseDetailMegabyteChoices = [3, 6, 12, 24];
+  static const japaneseDirectoryMegabyteChoices = [1, 2, 4];
+  static const japaneseObservationEntryChoices = [512, 1024, 2048, 4096];
+  static const japaneseObservationKilobyteChoices = [128, 256, 512, 1024];
+  static const syncRunChoices = [10, 24, 50, 100];
+  static const audioIdleMinuteChoices = [5, 20, 60];
+
+  CacheManagementSettings copyWith({
+    int? imageCacheMegabytes,
+    int? databaseCoverMegabytes,
+    int? japanesePageEntries,
+    int? japaneseDetailEntries,
+    int? japanesePageMegabytes,
+    int? japaneseDetailMegabytes,
+    int? japaneseDirectoryMegabytes,
+    int? japaneseObservationEntries,
+    int? japaneseObservationKilobytes,
+    int? syncRunsPerSource,
+    int? audioIdleMinutes,
+  }) => CacheManagementSettings(
+    imageCacheMegabytes: imageCacheMegabytes ?? this.imageCacheMegabytes,
+    databaseCoverMegabytes:
+        databaseCoverMegabytes ?? this.databaseCoverMegabytes,
+    japanesePageEntries: japanesePageEntries ?? this.japanesePageEntries,
+    japaneseDetailEntries: japaneseDetailEntries ?? this.japaneseDetailEntries,
+    japanesePageMegabytes: japanesePageMegabytes ?? this.japanesePageMegabytes,
+    japaneseDetailMegabytes:
+        japaneseDetailMegabytes ?? this.japaneseDetailMegabytes,
+    japaneseDirectoryMegabytes:
+        japaneseDirectoryMegabytes ?? this.japaneseDirectoryMegabytes,
+    japaneseObservationEntries:
+        japaneseObservationEntries ?? this.japaneseObservationEntries,
+    japaneseObservationKilobytes:
+        japaneseObservationKilobytes ?? this.japaneseObservationKilobytes,
+    syncRunsPerSource: syncRunsPerSource ?? this.syncRunsPerSource,
+    audioIdleMinutes: audioIdleMinutes ?? this.audioIdleMinutes,
+  );
+
+  Map<String, Object> toJson() => {
+    'imageCacheMegabytes': imageCacheMegabytes,
+    'databaseCoverMegabytes': databaseCoverMegabytes,
+    'japanesePageEntries': japanesePageEntries,
+    'japaneseDetailEntries': japaneseDetailEntries,
+    'japanesePageMegabytes': japanesePageMegabytes,
+    'japaneseDetailMegabytes': japaneseDetailMegabytes,
+    'japaneseDirectoryMegabytes': japaneseDirectoryMegabytes,
+    'japaneseObservationEntries': japaneseObservationEntries,
+    'japaneseObservationKilobytes': japaneseObservationKilobytes,
+    'syncRunsPerSource': syncRunsPerSource,
+    'audioIdleMinutes': audioIdleMinutes,
+  };
+
+  factory CacheManagementSettings.fromJson(Object? value) {
+    if (value is! Map<String, dynamic>) return const CacheManagementSettings();
+    const defaults = CacheManagementSettings();
+    int pick(String key, List<int> choices, int fallback) {
+      final candidate = value[key];
+      return candidate is int && choices.contains(candidate)
+          ? candidate
+          : fallback;
+    }
+
+    return CacheManagementSettings(
+      imageCacheMegabytes: pick(
+        'imageCacheMegabytes',
+        imageCacheChoices,
+        defaults.imageCacheMegabytes,
+      ),
+      databaseCoverMegabytes: pick(
+        'databaseCoverMegabytes',
+        databaseCoverChoices,
+        defaults.databaseCoverMegabytes,
+      ),
+      japanesePageEntries: pick(
+        'japanesePageEntries',
+        japanesePageEntryChoices,
+        defaults.japanesePageEntries,
+      ),
+      japaneseDetailEntries: pick(
+        'japaneseDetailEntries',
+        japaneseDetailEntryChoices,
+        defaults.japaneseDetailEntries,
+      ),
+      japanesePageMegabytes: pick(
+        'japanesePageMegabytes',
+        japanesePageMegabyteChoices,
+        defaults.japanesePageMegabytes,
+      ),
+      japaneseDetailMegabytes: pick(
+        'japaneseDetailMegabytes',
+        japaneseDetailMegabyteChoices,
+        defaults.japaneseDetailMegabytes,
+      ),
+      japaneseDirectoryMegabytes: pick(
+        'japaneseDirectoryMegabytes',
+        japaneseDirectoryMegabyteChoices,
+        defaults.japaneseDirectoryMegabytes,
+      ),
+      japaneseObservationEntries: pick(
+        'japaneseObservationEntries',
+        japaneseObservationEntryChoices,
+        defaults.japaneseObservationEntries,
+      ),
+      japaneseObservationKilobytes: pick(
+        'japaneseObservationKilobytes',
+        japaneseObservationKilobyteChoices,
+        defaults.japaneseObservationKilobytes,
+      ),
+      syncRunsPerSource: pick(
+        'syncRunsPerSource',
+        syncRunChoices,
+        defaults.syncRunsPerSource,
+      ),
+      audioIdleMinutes: pick(
+        'audioIdleMinutes',
+        audioIdleMinuteChoices,
+        defaults.audioIdleMinutes,
+      ),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is CacheManagementSettings &&
+      imageCacheMegabytes == other.imageCacheMegabytes &&
+      databaseCoverMegabytes == other.databaseCoverMegabytes &&
+      japanesePageEntries == other.japanesePageEntries &&
+      japaneseDetailEntries == other.japaneseDetailEntries &&
+      japanesePageMegabytes == other.japanesePageMegabytes &&
+      japaneseDetailMegabytes == other.japaneseDetailMegabytes &&
+      japaneseDirectoryMegabytes == other.japaneseDirectoryMegabytes &&
+      japaneseObservationEntries == other.japaneseObservationEntries &&
+      japaneseObservationKilobytes == other.japaneseObservationKilobytes &&
+      syncRunsPerSource == other.syncRunsPerSource &&
+      audioIdleMinutes == other.audioIdleMinutes;
+
+  @override
+  int get hashCode => Object.hash(
+    imageCacheMegabytes,
+    databaseCoverMegabytes,
+    japanesePageEntries,
+    japaneseDetailEntries,
+    japanesePageMegabytes,
+    japaneseDetailMegabytes,
+    japaneseDirectoryMegabytes,
+    japaneseObservationEntries,
+    japaneseObservationKilobytes,
+    syncRunsPerSource,
+    audioIdleMinutes,
+  );
 }
 
 class AppSettingsRepository {
@@ -90,6 +300,13 @@ class AppSettingsRepository {
     final values = {
       for (final row in rows) row['key'] as String: row['value'] as String,
     };
+    if (values.containsKey('showSubtitles')) {
+      await _db.delete(
+        'app_settings',
+        where: 'key = ?',
+        whereArgs: ['showSubtitles'],
+      );
+    }
     final order = _parseCategories(values['cardTagOrder']);
     final visible = _parseCategories(values['visibleCardTags']);
     if (values.containsKey('visibleCardTags') &&
@@ -113,13 +330,24 @@ class AppSettingsRepository {
     }
     final colors = _parseCardTagColors(values['cardTagColors']);
     final valueColors = _parseCardValueColors(values['cardValueColors']);
+    CacheManagementSettings cacheManagement;
+    try {
+      cacheManagement = CacheManagementSettings.fromJson(
+        jsonDecode(values['cacheManagement'] ?? ''),
+      );
+    } on FormatException {
+      cacheManagement = const CacheManagementSettings();
+    }
     final recommenderUuid = await _loadOrCreateRecommenderUuid(
       values['recommenderUuid'],
     );
     return AppSettings(
-      defaultSource: values['defaultSource'] == 'asmr-one'
-          ? 'asmr-one'
-          : 'eara',
+      cacheManagement: cacheManagement,
+      defaultSource: _parseChoice(values['defaultSource'], const {
+        'eara',
+        'asmr-one',
+        japaneseAsmrSourceKey,
+      }, fallback: 'eara'),
       themeMode: ['system', 'light', 'dark'].contains(values['themeMode'])
           ? values['themeMode']!
           : 'system',
@@ -127,14 +355,18 @@ class AppSettingsRepository {
       autoNext: values['autoNext'] != 'false',
       forwardSkipSeconds: _parseSkipSeconds(
         values['forwardSkipSeconds'],
-        fallback: 30,
+        fallback: 15,
       ),
       rewindSkipSeconds: _parseSkipSeconds(
         values['rewindSkipSeconds'],
-        fallback: 5,
+        fallback: 15,
       ),
+      playbackSpeed: _parsePlaybackSpeed(values['playbackSpeed']),
+      volumeMultiplier: _parseVolumeMultiplier(values['volumeMultiplier']),
+      reverseChannels: _parseBool(values['reverseChannels'], fallback: false),
+      mergeChannels: _parseBool(values['mergeChannels'], fallback: false),
       keepScreenOnWhilePlaying: values['keepScreenOnWhilePlaying'] == 'true',
-      showSubtitles: values['showSubtitles'] == 'true',
+      ignoreAudioFocus: _parseBool(values['ignoreAudioFocus'], fallback: false),
       contentLanguage: _parseChoice(
         values['contentLanguage'],
         _contentLanguages,
@@ -172,7 +404,6 @@ class AppSettingsRepository {
         _preferredAudioTypes,
         fallback: 'all',
       ),
-      burnInProtection: _parseBool(values['burnInProtection'], fallback: true),
       recommenderUuid: recommenderUuid,
       cardTagOrder: [
         ...order,
@@ -191,25 +422,56 @@ class AppSettingsRepository {
       ),
       showPopularShelf: values['showPopularShelf'] != 'false',
       colorCardsByAge: values['colorCardsByAge'] == 'true',
+      priceTagColorScheme: PriceTagColorScheme.fromStorageKey(
+        values['priceTagColorScheme'],
+      ),
+      autoTranslateCardTitles: values['autoTranslateCardTitles'] == 'true',
+      translationProvider: _parseChoice(
+        values['translationProvider'],
+        _translationProviders,
+        fallback: 'google',
+      ),
+      translationTargetLanguage: _parseChoice(
+        values['translationTargetLanguage'],
+        _translationTargetLanguages,
+        fallback: 'zh-CN',
+      ),
+      translationBingRegion:
+          values['translationBingRegion']?.trim().isNotEmpty == true
+          ? values['translationBingRegion']!.trim()
+          : 'global',
+      translationLlmEndpoint: values['translationLlmEndpoint']?.trim() ?? '',
+      translationLlmModel: values['translationLlmModel']?.trim() ?? '',
+      recentSearches: _parseRecentSearches(values['recentSearches']),
     );
   }
 
   Future<void> setDefaultSource(String value) => _set('defaultSource', value);
+  Future<void> setCacheManagement(CacheManagementSettings value) =>
+      _set('cacheManagement', jsonEncode(value.toJson()));
   Future<void> setThemeMode(String value) => _set('themeMode', value);
   Future<void> setUseDynamicColor(bool value) =>
       _set('useDynamicColor', '$value');
   Future<void> setAutoNext(bool value) => _set('autoNext', '$value');
   Future<void> setForwardSkipSeconds(int value) => _set(
     'forwardSkipSeconds',
-    _validSkipSeconds.contains(value) ? '$value' : '30',
+    _validSkipSeconds.contains(value) ? '$value' : '15',
   );
   Future<void> setRewindSkipSeconds(int value) => _set(
     'rewindSkipSeconds',
-    _validSkipSeconds.contains(value) ? '$value' : '5',
+    _validSkipSeconds.contains(value) ? '$value' : '15',
   );
+  Future<void> setPlaybackSpeed(double value) =>
+      _set('playbackSpeed', _formatPlaybackSpeed(value));
+  Future<void> setVolumeMultiplier(double value) =>
+      _set('volumeMultiplier', _formatVolumeMultiplier(value));
+  Future<void> setReverseChannels(bool value) =>
+      _set('reverseChannels', '$value');
+  Future<void> setMergeChannels(bool value) => _set('mergeChannels', '$value');
   Future<void> setKeepScreenOnWhilePlaying(bool value) =>
       _set('keepScreenOnWhilePlaying', '$value');
-  Future<void> setShowSubtitles(bool value) => _set('showSubtitles', '$value');
+  Future<void> setIgnoreAudioFocus(bool value) =>
+      _set('ignoreAudioFocus', '$value');
   Future<void> setContentLanguage(String value) => _set(
     'contentLanguage',
     _normalizeChoice(value, _contentLanguages, fallback: 'all'),
@@ -228,6 +490,8 @@ class AppSettingsRepository {
   );
   Future<void> setGlobalFilterText(String value) =>
       _set('globalFilterText', value);
+  Future<void> setRecentSearches(List<String> value) =>
+      _set('recentSearches', jsonEncode(value));
   Future<void> setSourceServer(String value) => _set(
     'sourceServer',
     _normalizeChoice(value, _sourceServers, fallback: 'api.asmr.one'),
@@ -238,8 +502,6 @@ class AppSettingsRepository {
     'preferredAudioType',
     _normalizeChoice(value, _preferredAudioTypes, fallback: 'all'),
   );
-  Future<void> setBurnInProtection(bool value) =>
-      _set('burnInProtection', '$value');
   Future<void> setCardTagOrder(List<CardTagCategory> value) =>
       _set('cardTagOrder', value.map((category) => category.key).join(','));
   Future<void> setVisibleCardTags(Set<CardTagCategory> value) =>
@@ -276,6 +538,26 @@ class AppSettingsRepository {
       _set('showPopularShelf', '$value');
   Future<void> setColorCardsByAge(bool value) =>
       _set('colorCardsByAge', '$value');
+  Future<void> setPriceTagColorScheme(PriceTagColorScheme value) =>
+      _set('priceTagColorScheme', value.key);
+  Future<void> setAutoTranslateCardTitles(bool value) =>
+      _set('autoTranslateCardTitles', '$value');
+  Future<void> setTranslationProvider(String value) => _set(
+    'translationProvider',
+    _normalizeChoice(value, _translationProviders, fallback: 'google'),
+  );
+  Future<void> setTranslationTargetLanguage(String value) => _set(
+    'translationTargetLanguage',
+    _normalizeChoice(value, _translationTargetLanguages, fallback: 'zh-CN'),
+  );
+  Future<void> setTranslationBingRegion(String value) => _set(
+    'translationBingRegion',
+    value.trim().isEmpty ? 'global' : value.trim(),
+  );
+  Future<void> setTranslationLlmEndpoint(String value) =>
+      _set('translationLlmEndpoint', value.trim());
+  Future<void> setTranslationLlmModel(String value) =>
+      _set('translationLlmModel', value.trim());
 
   int _parseCardMinWidth(String? value) =>
       (int.tryParse(value ?? '') ?? 170).clamp(100, 250);
@@ -299,6 +581,12 @@ class AppSettingsRepository {
     'm4a',
     'aac',
   };
+  static const _translationProviders = {
+    'google',
+    'caiyun',
+    'openai-compatible',
+  };
+  static const _translationTargetLanguages = {'zh-CN', 'zh-TW', 'en'};
   static final _recommenderUuidPattern = RegExp(
     r'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
     caseSensitive: false,
@@ -323,6 +611,22 @@ class AppSettingsRepository {
   };
 
   String? _parseOptionalId(String? value) => _normalizeOptionalId(value);
+
+  List<String> _parseRecentSearches(String? value) {
+    if (value == null || value.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(value);
+      if (decoded is! List) return const [];
+      return decoded
+          .whereType<String>()
+          .map((entry) => entry.trim())
+          .where((entry) => entry.isNotEmpty)
+          .take(12)
+          .toList(growable: false);
+    } on FormatException {
+      return const [];
+    }
+  }
 
   String? _normalizeOptionalId(String? value) {
     final id = value?.trim();
@@ -388,6 +692,42 @@ class AppSettingsRepository {
     return seconds != null && _validSkipSeconds.contains(seconds)
         ? seconds
         : fallback;
+  }
+
+  double _parsePlaybackSpeed(String? value) {
+    final speed = double.tryParse(value ?? '');
+    return speed != null && speed.isFinite && speed >= 0.5 && speed <= 3.0
+        ? _round(speed, 2)
+        : 1.0;
+  }
+
+  double _parseVolumeMultiplier(String? value) {
+    final multiplier = double.tryParse(value ?? '');
+    return multiplier != null &&
+            multiplier.isFinite &&
+            multiplier >= 1.0 &&
+            multiplier <= 8.0
+        ? _round(multiplier, 1)
+        : 1.0;
+  }
+
+  String _formatPlaybackSpeed(double value) {
+    final normalized = value.isFinite && value >= 0.5 && value <= 3.0
+        ? _round(value, 2)
+        : 1.0;
+    return normalized.toStringAsFixed(2);
+  }
+
+  String _formatVolumeMultiplier(double value) {
+    final normalized = value.isFinite && value >= 1.0 && value <= 8.0
+        ? _round(value, 1)
+        : 1.0;
+    return normalized.toStringAsFixed(1);
+  }
+
+  double _round(double value, int decimals) {
+    final factor = pow(10, decimals).toDouble();
+    return (value * factor).round() / factor;
   }
 
   Map<CardTagCategory, String> _parseCardTagColors(String? value) {

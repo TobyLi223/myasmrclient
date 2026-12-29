@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:asmr_client/data/local/account_session_store.dart';
 import 'package:asmr_client/data/local/app_database.dart';
@@ -11,11 +12,40 @@ import 'package:asmr_client/features/discover/discover_controller.dart';
 import 'package:asmr_client/features/account/asmr_one_account_controller.dart';
 import 'package:asmr_client/features/settings/app_settings_controller.dart';
 import 'package:asmr_client/domain/catalog_filters.dart';
+import 'package:asmr_client/domain/card_tag_category.dart';
 import 'package:asmr_client/domain/source_work.dart';
+import 'package:asmr_client/domain/work_card_metadata.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+class _BlockingCardHydrationRepository extends WorkRepository {
+  _BlockingCardHydrationRepository({required super.database});
+
+  final hydrationStarted = Completer<void>();
+  final releaseHydration = Completer<void>();
+  final hydrationFinished = Completer<void>();
+  bool _blockNextHydration = false;
+
+  void blockNextHydration() => _blockNextHydration = true;
+
+  @override
+  Future<Map<(String, String), SourceWork>> upsertAndGetCachedSourceWorks(
+    Iterable<SourceWork> sourceWorks,
+  ) async {
+    final items = sourceWorks.toList(growable: false);
+    if (!_blockNextHydration) {
+      return super.upsertAndGetCachedSourceWorks(items);
+    }
+    _blockNextHydration = false;
+    hydrationStarted.complete();
+    await releaseHydration.future;
+    final result = await super.upsertAndGetCachedSourceWorks(items);
+    hydrationFinished.complete();
+    return result;
+  }
+}
 
 void main() {
   setUpAll(sqfliteFfiInit);
@@ -29,6 +59,468 @@ void main() {
   });
 
   tearDown(() => database.close());
+
+  test('unavailable Japanese ASMR never falls through to Eara', () async {
+    final requests = <Uri>[];
+    final controller = DiscoverController(
+      source: EaraRepository(
+        backendBaseUri: Uri.parse('https://backend.test'),
+        client: MockClient((request) async {
+          requests.add(request.url);
+          return http.Response('{"items":[]}', 200);
+        }),
+      ),
+      works: works,
+    )..selectedSource = 'japanese-asmr';
+    addTearDown(controller.dispose);
+
+    await controller.loadFeed();
+    expect(requests, isEmpty);
+    expect(controller.error, isNotNull);
+  });
+
+  test('cross-source lookup resolves only an exact ASMR.ONE RJ', () async {
+    final requests = <Uri>[];
+    final currentSourceRequests = <Uri>[];
+    final controller = DiscoverController(
+      source: EaraRepository(
+        backendBaseUri: Uri.parse('https://backend.test'),
+        client: MockClient((request) async {
+          currentSourceRequests.add(request.url);
+          return http.Response('{"items":[]}', 200);
+        }),
+      ),
+      works: works,
+      asmrOneSource: AsmrOneRepository(
+        baseUri: Uri.parse('https://asmr-one.test'),
+        client: MockClient((request) async {
+          requests.add(request.url);
+          return switch (request.url.path) {
+            '/api/search/RJ000777' => http.Response(
+              jsonEncode({
+                'works': [
+                  {
+                    'id': 41,
+                    'source_id': 'RJ000778',
+                    'title': 'A nearby but different work',
+                  },
+                  {
+                    'id': 42,
+                    'source_id': 'RJ000777',
+                    'title': 'Exact ASMR.ONE edition',
+                    'mainCoverUrl': 'https://covers.test/42.jpg',
+                  },
+                ],
+                'pagination': {'currentPage': 1, 'pageSize': 20},
+              }),
+              200,
+            ),
+            '/api/tracks/42' => http.Response('[]', 200),
+            '/api/work/42' => http.Response(
+              '{"id":42,"source_id":"RJ000777",'
+              '"title":"Exact ASMR.ONE edition",'
+              '"mainCoverUrl":"https://covers.test/42.jpg"}',
+              200,
+            ),
+            _ => throw StateError('Unexpected ASMR.ONE request ${request.url}'),
+          };
+        }),
+      ),
+    );
+    addTearDown(controller.dispose);
+
+    final match = await controller.findAsmrOneWorkByRj('rj000777');
+
+    expect(match?.sourceKey, 'asmr-one');
+    expect(match?.sourceId, '42');
+    expect(match?.rj, 'RJ000777');
+    expect(requests.map((uri) => uri.path), [
+      '/api/search/RJ000777',
+      '/api/tracks/42',
+      '/api/work/42',
+    ]);
+    expect(currentSourceRequests, isEmpty);
+    final stored = await works.getWorkSummary('RJ000777');
+    expect(stored?.sourceWorks.map((source) => source.sourceKey), ['asmr-one']);
+  });
+
+  test('feed cards reuse the complete cached card object', () async {
+    await works.upsertSourceWork(
+      SourceWork(
+        sourceKey: 'eara',
+        sourceId: 'cached',
+        rj: 'RJ000042',
+        title: 'Old cached title',
+        coverUrl: 'https://covers.test/card.jpg',
+        thumbnailBytes: Uint8List.fromList([2, 4, 6, 8]),
+        metadataJson:
+            '{"circle":"Quiet Circle","language_editions":'
+            '[{"lang":"CHI_HANS","workno":"RJ000042"}]}',
+        tags: const ['Rain', 'Whispers'],
+        duration: const Duration(minutes: 4),
+      ),
+    );
+    final controller = DiscoverController(
+      source: EaraRepository(
+        backendBaseUri: Uri.parse('https://backend.test'),
+        client: MockClient(
+          (_) async => http.Response(
+            '{"items":[{"id":"cached","rj":"RJ000042",'
+            '"title":"Fresh title","cover_url":"https://covers.test/card.jpg"}],'
+            '"total":1,"limit":20,"offset":0}',
+            200,
+          ),
+        ),
+      ),
+      works: works,
+    );
+
+    await controller.loadFeed();
+
+    expect(controller.results.single.title, 'Fresh title');
+    expect(controller.results.single.thumbnailBytes, [2, 4, 6, 8]);
+    expect(controller.results.single.tags, ['Rain', 'Whispers']);
+    expect(controller.results.single.duration, const Duration(minutes: 4));
+    expect(controller.results.single.metadataJson, contains('Quiet Circle'));
+    expect(
+      controller.results.single.metadataJson,
+      contains('language_editions'),
+    );
+    controller.dispose();
+  });
+
+  test(
+    'feed cards are fully persisted when initial loading completes',
+    () async {
+      final controller = DiscoverController(
+        source: EaraRepository(
+          backendBaseUri: Uri.parse('https://backend.test'),
+          client: MockClient(
+            (_) async => http.Response(
+              '{"items":[{"id":"whole-card","rj":"RJ000043",'
+              '"title":"Whole card","cover_url":"/covers/whole.jpg",'
+              '"tags":["Rain"],"duration_seconds":120}],'
+              '"total":1,"limit":20,"offset":0}',
+              200,
+            ),
+          ),
+        ),
+        works: works,
+      );
+
+      await controller.loadFeed();
+
+      final stored = (await works.getWork('RJ000043'))!.sourceWorks.single;
+      expect(stored.sourceId, 'whole-card');
+      expect(stored.title, 'Whole card');
+      expect(stored.coverUrl, 'https://backend.test/covers/whole.jpg');
+      expect(stored.tags, ['Rain']);
+      expect(stored.duration, const Duration(minutes: 2));
+      expect(
+        WorkCardMetadata.fromSourceWork(controller.results.single)
+            .valueFor(CardTagCategory.duration),
+        '2min',
+      );
+      expect(stored.thumbnailBytes, isNull);
+      controller.dispose();
+    },
+  );
+
+  test(
+    'visible Eara cards load complete track duration and persist it',
+    () async {
+      final requests = <Uri>[];
+      final controller = DiscoverController(
+        source: EaraRepository(
+          backendBaseUri: Uri.parse('https://backend.test'),
+          client: MockClient((request) async {
+            requests.add(request.url);
+            if (request.url.path == '/api/jp-asmr/tracks') {
+              return http.Response(
+                '[{"id":"folder","type":"folder","children":['
+                '{"id":"voice-a","title":"Voice A.mp3","type":"audio",'
+                '"duration_seconds":120},'
+                '{"id":"voice-b","title":"Voice B.mp3","type":"audio",'
+                '"duration_seconds":30}]}]',
+                200,
+              );
+            }
+            return http.Response(
+              '{"items":[{"id":"eara-duration","rj":"RJ000047",'
+              '"title":"Duration source"}],"total":1,"limit":20,"offset":0}',
+              200,
+            );
+          }),
+        ),
+        works: works,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.loadFeed();
+      final card = controller.results.single;
+      final firstLoad = controller.ensureEaraCardDuration(card);
+      final duplicateLoad = controller.ensureEaraCardDuration(card);
+
+      expect(identical(firstLoad, duplicateLoad), isTrue);
+      await Future.wait([firstLoad, duplicateLoad]);
+
+      expect(
+        requests.where((uri) => uri.path == '/api/jp-asmr/tracks'),
+        hasLength(1),
+      );
+      expect(controller.results.single.duration, const Duration(seconds: 150));
+      expect(
+        WorkCardMetadata.fromSourceWork(controller.results.single)
+            .valueFor(CardTagCategory.duration),
+        '3min',
+      );
+      final stored = (await works.getWork('RJ000047'))!.sourceWorks.single;
+      expect(stored.duration, const Duration(seconds: 150));
+
+      await controller.loadFeed();
+      expect(controller.results.single.duration, const Duration(seconds: 150));
+    },
+  );
+
+  test(
+    'visible Eara cards omit duration when any audio track duration is missing',
+    () async {
+      var trackRequests = 0;
+      final controller = DiscoverController(
+        source: EaraRepository(
+          backendBaseUri: Uri.parse('https://backend.test'),
+          client: MockClient((request) async {
+            if (request.url.path == '/api/jp-asmr/tracks') {
+              trackRequests++;
+              return http.Response(
+                '[{"id":"voice-a","title":"Voice A.mp3","type":"audio",'
+                '"duration_seconds":120},'
+                '{"id":"voice-b","title":"Voice B.mp3","type":"audio"}]',
+                200,
+              );
+            }
+            return http.Response(
+              '{"items":[{"id":"eara-partial","rj":"RJ000048",'
+              '"title":"Partial duration source"}],'
+              '"total":1,"limit":20,"offset":0}',
+              200,
+            );
+          }),
+        ),
+        works: works,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.loadFeed();
+      await controller.ensureEaraCardDuration(controller.results.single);
+      await controller.ensureEaraCardDuration(controller.results.single);
+
+      expect(trackRequests, 1);
+      expect(controller.results.single.duration, isNull);
+      final stored = (await works.getWork('RJ000048'))!.sourceWorks.single;
+      expect(stored.duration, isNull);
+    },
+  );
+
+  test(
+    'Eara card duration requests are limited to two concurrent requests',
+    () async {
+      final responses = List.generate(3, (_) => Completer<http.Response>());
+      var trackRequests = 0;
+      var activeTrackRequests = 0;
+      var maxActiveTrackRequests = 0;
+      final controller = DiscoverController(
+        source: EaraRepository(
+          backendBaseUri: Uri.parse('https://backend.test'),
+          client: MockClient((request) async {
+            if (request.url.path == '/api/jp-asmr/tracks') {
+              final index = trackRequests++;
+              activeTrackRequests++;
+              if (activeTrackRequests > maxActiveTrackRequests) {
+                maxActiveTrackRequests = activeTrackRequests;
+              }
+              final response = await responses[index].future;
+              activeTrackRequests--;
+              return response;
+            }
+            return http.Response(
+              '{"items":['
+              '{"id":"eara-one","rj":"RJ000051","title":"One"},'
+              '{"id":"eara-two","rj":"RJ000052","title":"Two"},'
+              '{"id":"eara-three","rj":"RJ000053","title":"Three"}'
+              '],"total":3,"limit":20,"offset":0}',
+              200,
+            );
+          }),
+        ),
+        works: works,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.loadFeed();
+      final loads = controller.results
+          .map(controller.ensureEaraCardDuration)
+          .toList(growable: false);
+
+      await _waitUntil(() => trackRequests == 2);
+      expect(maxActiveTrackRequests, 2);
+      responses[0].complete(
+        http.Response(
+          '[{"id":"voice-1","title":"Voice.mp3","type":"audio",'
+          '"duration_seconds":60}]',
+          200,
+        ),
+      );
+      await _waitUntil(() => trackRequests == 3);
+      expect(maxActiveTrackRequests, 2);
+      responses[1].complete(
+        http.Response(
+          '[{"id":"voice-2","title":"Voice.mp3","type":"audio",'
+          '"duration_seconds":60}]',
+          200,
+        ),
+      );
+      responses[2].complete(
+        http.Response(
+          '[{"id":"voice-3","title":"Voice.mp3","type":"audio",'
+          '"duration_seconds":60}]',
+          200,
+        ),
+      );
+      await Future.wait(loads);
+
+      expect(trackRequests, 3);
+      expect(maxActiveTrackRequests, 2);
+      expect(controller.results.map((work) => work.duration), [
+        const Duration(minutes: 1),
+        const Duration(minutes: 1),
+        const Duration(minutes: 1),
+      ]);
+    },
+  );
+
+  test('shows the ASMR.ONE first page while its card cache is busy', () async {
+    final repository = _BlockingCardHydrationRepository(database: database);
+    await repository.upsertSourceWork(
+      SourceWork(
+        sourceKey: 'asmr-one',
+        sourceId: '44',
+        rj: 'RJ000044',
+        title: 'Cached title',
+        coverUrl: 'https://covers.test/card.jpg',
+        thumbnailBytes: Uint8List.fromList([2, 4, 6, 8]),
+        tags: const ['Rain'],
+      ),
+    );
+    repository.blockNextHydration();
+    final controller = DiscoverController(
+      source: EaraRepository(
+        backendBaseUri: Uri.parse('https://backend.test'),
+        client: MockClient((_) async => http.Response('{"items":[]}', 200)),
+      ),
+      works: repository,
+      asmrOneSource: AsmrOneRepository(
+        baseUri: Uri.parse('https://asmr-one.test'),
+        client: MockClient(
+          (_) async => http.Response(
+            '{"works":[{"id":44,"source_id":"RJ000044","title":"Fresh title",'
+            '"mainCoverUrl":"https://covers.test/card.jpg"}],'
+            '"pagination":{"currentPage":1,"pageSize":20,"totalCount":1}}',
+            200,
+          ),
+        ),
+      ),
+    )..selectedSource = 'asmr-one';
+    addTearDown(controller.dispose);
+
+    final loading = controller.loadFeed();
+    try {
+      await repository.hydrationStarted.future.timeout(
+        const Duration(seconds: 2),
+      );
+      expect(controller.results.map((work) => work.title), ['Fresh title']);
+      expect(controller.isLoading, isFalse);
+    } finally {
+      repository.releaseHydration.complete();
+      await loading;
+      await controller.waitForPendingCardHydrations();
+    }
+
+    expect(controller.results.single.thumbnailBytes, [2, 4, 6, 8]);
+    expect(controller.results.single.tags, ['Rain']);
+    final stored = (await repository.getWork('RJ000044'))!.sourceWorks.single;
+    expect(stored.title, 'Fresh title');
+    expect(stored.thumbnailBytes, [2, 4, 6, 8]);
+  });
+
+  for (final page in [
+    DiscoverHomePage.popular,
+    DiscoverHomePage.personalized,
+  ]) {
+    test(
+      'shows ${page.name} recommendations while card cache is busy',
+      () async {
+        final repository = _BlockingCardHydrationRepository(database: database)
+          ..blockNextHydration();
+        final remote = AsmrOneRepository(
+          baseUri: Uri.parse('https://asmr-one.test'),
+          client: MockClient(
+            (_) async => http.Response(
+              '{"works":[{"id":45,"source_id":"RJ000045",'
+              '"title":"Recommendation","tags":["Rain"]}],'
+              '"pagination":{"currentPage":1,"pageSize":20,"totalCount":1}}',
+              200,
+            ),
+          ),
+        );
+        final settings = AppSettingsController(
+          AppSettingsRepository(database: database),
+        )..settings = const AppSettings(recommenderUuid: 'recommend-user');
+        final account = _account(remote, repository, database)
+          ..token = 'session-token';
+        final controller = DiscoverController(
+          source: EaraRepository(
+            backendBaseUri: Uri.parse('https://backend.test'),
+            client: MockClient((_) async => http.Response('{"items":[]}', 200)),
+          ),
+          works: repository,
+          asmrOneSource: remote,
+          account: account,
+          settings: settings,
+        )..selectedSource = 'asmr-one';
+        addTearDown(() {
+          controller.dispose();
+          account.dispose();
+          settings.dispose();
+        });
+
+        final loading = controller.refreshHomePage(page);
+        try {
+          await repository.hydrationStarted.future.timeout(
+            const Duration(seconds: 2),
+          );
+          final visible = page == DiscoverHomePage.popular
+              ? controller.popularWorks
+              : controller.personalizedWorks;
+          final isLoading = page == DiscoverHomePage.popular
+              ? controller.isLoadingPopular
+              : controller.isLoadingPersonalized;
+          expect(visible.map((work) => work.title), ['Recommendation']);
+          expect(isLoading, isFalse);
+        } finally {
+          repository.releaseHydration.complete();
+          await loading;
+          await controller.waitForPendingCardHydrations();
+        }
+
+        final stored = (await repository.getWork('RJ000045'))!
+            .sourceWorks
+            .single;
+        expect(stored.title, 'Recommendation');
+        expect(stored.tags, ['Rain']);
+      },
+    );
+  }
 
   test('submitting an empty query reloads the first Eara feed page', () async {
     final requests = <Uri>[];
@@ -69,6 +561,114 @@ void main() {
   });
 
   test(
+    'exiting search restores loaded feed pages and pagination progress',
+    () async {
+      final requestedOffsets = <String?>[];
+      final source = EaraRepository(
+        backendBaseUri: Uri.parse('https://backend.test'),
+        client: MockClient((request) async {
+          final query = request.url.queryParameters['q'];
+          requestedOffsets.add(request.url.queryParameters['offset']);
+          if (query == 'rain') {
+            return http.Response(
+              '{"items":[{"id":"search-rain","rj":"RJ000900",'
+              '"title":"Search result"}],"total":1,"limit":20,"offset":0}',
+              200,
+            );
+          }
+          final offset = int.parse(request.url.queryParameters['offset']!);
+          final items = [
+            for (var index = offset; index < offset + 20; index++)
+              {
+                'id': 'feed-$index',
+                'rj': 'RJ${index.toString().padLeft(6, '0')}',
+                'title': 'Feed work $index',
+              },
+          ];
+          return http.Response(
+            jsonEncode({
+              'items': items,
+              'total': 60,
+              'limit': 20,
+              'offset': offset,
+            }),
+            200,
+          );
+        }),
+      );
+      final controller = DiscoverController(source: source, works: works);
+
+      await controller.loadFeed();
+      await controller.loadMore();
+      expect(controller.results, hasLength(40));
+      expect(controller.hasNextPage, isTrue);
+
+      await controller.search('rain');
+      expect(controller.results.single.title, 'Search result');
+      await controller.search('');
+
+      expect(controller.query, isEmpty);
+      expect(controller.results, hasLength(40));
+      expect(controller.results.first.title, 'Feed work 0');
+      expect(controller.results.last.title, 'Feed work 39');
+      expect(controller.hasNextPage, isTrue);
+      expect(requestedOffsets, ['0', '20', '0']);
+
+      await controller.loadMore();
+      expect(requestedOffsets, ['0', '20', '0', '40']);
+      expect(controller.results, hasLength(60));
+      controller.dispose();
+      await controller.waitForPendingCardHydrations();
+    },
+  );
+
+  test(
+    'exiting search prevents a pending search from replacing the feed',
+    () async {
+      final searchStarted = Completer<void>();
+      final searchResponse = Completer<http.Response>();
+      final controller =
+          DiscoverController(
+              source: EaraRepository(
+                backendBaseUri: Uri.parse('https://backend.test'),
+                client: MockClient((request) {
+                  if (request.url.queryParameters['q'] == 'rain') {
+                    if (!searchStarted.isCompleted) searchStarted.complete();
+                    return searchResponse.future;
+                  }
+                  return Future.value(http.Response('{"items":[]}', 200));
+                }),
+              ),
+              works: works,
+            )
+            ..results = [
+              const SourceWork(
+                sourceKey: 'eara',
+                sourceId: 'browse-before-search',
+                rj: 'RJ000901',
+                title: 'Browse before search',
+              ),
+            ];
+
+      final pendingSearch = controller.search('rain');
+      await searchStarted.future;
+      await controller.search('');
+      searchResponse.complete(
+        http.Response(
+          '{"items":[{"id":"late-search","rj":"RJ000902",'
+          '"title":"Late search result"}],"total":1,"limit":20,"offset":0}',
+          200,
+        ),
+      );
+      await pendingSearch;
+
+      expect(controller.query, isEmpty);
+      expect(controller.results.single.title, 'Browse before search');
+      controller.dispose();
+    },
+  );
+
+  test(
     'coalesces concurrent feed loads and reuses the cached first page',
     () async {
       final response = Completer<http.Response>();
@@ -102,6 +702,87 @@ void main() {
       expect(requestCount, 1);
       expect(controller.results.single.title, 'Cached');
       controller.dispose();
+    },
+  );
+
+  test(
+    'reloads a stale in-flight first page after switching A to B to A',
+    () async {
+      final staleResponse = Completer<http.Response>();
+      var earaRequests = 0;
+      final controller = DiscoverController(
+        source: EaraRepository(
+          backendBaseUri: Uri.parse('https://backend.test'),
+          client: MockClient((_) async {
+            earaRequests++;
+            if (earaRequests == 1) return staleResponse.future;
+            return http.Response(
+              '{"items":[{"id":"fresh","rj":"RJ000002","title":"Fresh A"}],'
+              '"total":1,"limit":20,"offset":0}',
+              200,
+            );
+          }),
+        ),
+        works: works,
+        asmrOneSource: AsmrOneRepository(
+          baseUri: Uri.parse('https://asmr-one.test'),
+          client: MockClient((_) async => http.Response('{"works":[]}', 200)),
+        ),
+      );
+
+      Future<void> waitForFeedIdle() async {
+        final completed = Completer<void>();
+        void onChanged() {
+          if (!controller.isLoading && !completed.isCompleted) {
+            completed.complete();
+          }
+        }
+
+        controller.addListener(onChanged);
+        try {
+          onChanged();
+          await completed.future.timeout(const Duration(seconds: 5));
+        } finally {
+          controller.removeListener(onChanged);
+        }
+      }
+
+      final initialA = controller.loadFeed();
+      await Future<void>.delayed(Duration.zero);
+      expect(earaRequests, 1);
+
+      try {
+        controller.selectSource('asmr-one');
+        await waitForFeedIdle();
+        controller.selectSource('eara');
+        await waitForFeedIdle();
+
+        expect(earaRequests, 2);
+        expect(controller.results.map((work) => work.title), ['Fresh A']);
+
+        staleResponse.complete(
+          http.Response(
+            '{"items":[{"id":"stale","rj":"RJ000001","title":"Stale A"}],'
+            '"total":1,"limit":20,"offset":0}',
+            200,
+          ),
+        );
+        await initialA;
+
+        expect(controller.results.map((work) => work.title), ['Fresh A']);
+      } finally {
+        if (!staleResponse.isCompleted) {
+          staleResponse.complete(
+            http.Response(
+              '{"items":[{"id":"stale","rj":"RJ000001","title":"Stale A"}],'
+              '"total":1,"limit":20,"offset":0}',
+              200,
+            ),
+          );
+        }
+        await initialA.catchError((_) {});
+        controller.dispose();
+      }
     },
   );
 
@@ -784,7 +1465,71 @@ void main() {
     expect(controller.results, hasLength(40));
     expect(controller.results.last.rj, 'RJ000040');
     controller.dispose();
+    await controller.waitForPendingCardHydrations();
   });
+
+  test(
+    'appends a fetched page before its card cache transaction finishes',
+    () async {
+      final repository = _BlockingCardHydrationRepository(database: database);
+      works = repository;
+      final remote = AsmrOneRepository(
+        baseUri: Uri.parse('https://asmr-one.test'),
+        client: MockClient((request) async {
+          final page = int.parse(request.url.queryParameters['page']!);
+          final firstId = (page - 1) * 20 + 1;
+          return http.Response(
+            jsonEncode({
+              'works': [
+                for (var index = firstId; index < firstId + 20; index++)
+                  {
+                    'id': index,
+                    'original_workno': 'RJ${index.toString().padLeft(6, '0')}',
+                    'title': 'Work $index',
+                  },
+              ],
+              'pagination': {
+                'currentPage': page,
+                'pageSize': 20,
+                'totalCount': 40,
+              },
+            }),
+            200,
+          );
+        }),
+      );
+      final controller = DiscoverController(
+        source: EaraRepository(
+          backendBaseUri: Uri.parse('https://backend.test'),
+          client: MockClient((_) async => http.Response('{"items":[]}', 200)),
+        ),
+        works: repository,
+        asmrOneSource: remote,
+      )..selectedSource = 'asmr-one';
+      addTearDown(controller.dispose);
+
+      await controller.loadFeed();
+      expect(controller.results, hasLength(20));
+      repository.blockNextHydration();
+
+      final loading = controller.loadMore();
+      try {
+        await repository.hydrationStarted.future.timeout(
+          const Duration(seconds: 1),
+        );
+        expect(controller.results, hasLength(40));
+        expect(controller.isLoadingMore, isFalse);
+      } finally {
+        if (!repository.releaseHydration.isCompleted) {
+          repository.releaseHydration.complete();
+        }
+        await loading;
+      }
+      await repository.hydrationFinished.future.timeout(
+        const Duration(seconds: 1),
+      );
+    },
+  );
 
   test('translation-only feed skips pages without translated works', () async {
     final requests = <http.Request>[];
@@ -839,6 +1584,7 @@ void main() {
     ]);
 
     controller.dispose();
+    await controller.waitForPendingCardHydrations();
   });
 
   test('search errors use a Chinese message', () async {

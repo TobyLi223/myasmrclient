@@ -1,11 +1,18 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../../app/developer_log.dart';
 import '../../data/local/disk_image_cache.dart';
 import '../../domain/track_node.dart';
+import 'image_ocr_service.dart';
+import 'external_file_export_service.dart';
 import '../player/playback_controller.dart';
 import '../player/player_layout.dart';
+import '../settings/translation_service_scope.dart';
 
 class ImageViewerScreen extends StatefulWidget {
   const ImageViewerScreen({
@@ -15,6 +22,9 @@ class ImageViewerScreen extends StatefulWidget {
     this.headers = const {},
     this.playback,
     this.imageCache,
+    this.imageOcr,
+    this.imageSizeResolver,
+    this.developerLogs,
   });
 
   final TrackNode track;
@@ -22,6 +32,9 @@ class ImageViewerScreen extends StatefulWidget {
   final Map<String, String> headers;
   final PlaybackController? playback;
   final DiskImageCache? imageCache;
+  final ImageOcrService? imageOcr;
+  final Future<Size> Function(File file)? imageSizeResolver;
+  final DeveloperLogService? developerLogs;
 
   @override
   State<ImageViewerScreen> createState() => _ImageViewerScreenState();
@@ -33,6 +46,13 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
   Offset? _doubleTapPosition;
   int _imageRevision = 0;
   late Future<File?> _imageFile;
+  List<ImageOcrBlock> _translatedBlocks = const [];
+  Map<String, String> _translatedTextByOriginal = const {};
+  Size? _sourceImageSize;
+  bool _showTranslatedImage = false;
+  bool _translationInProgress = false;
+
+  ImageOcrService get _imageOcr => widget.imageOcr ?? imageOcrService;
 
   @override
   void initState() {
@@ -48,17 +68,62 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
         oldWidget.sourceKey != widget.sourceKey ||
         oldWidget.headers.toString() != widget.headers.toString()) {
       _imageFile = _loadImage();
+      _translatedBlocks = const [];
+      _translatedTextByOriginal = const {};
+      _sourceImageSize = null;
+      _showTranslatedImage = false;
     }
   }
 
   Future<File?> _loadImage() async {
     final rawUrl = widget.track.streamUrl ?? widget.track.downloadUrl;
     final uri = Uri.tryParse(rawUrl ?? '');
-    if (uri == null || !uri.hasScheme || !uri.hasAuthority) return null;
-    return (widget.imageCache ?? DiskImageCache.instance).getFile(
-      uri,
-      sourceKey: widget.sourceKey,
-      headers: widget.headers,
+    if (uri == null || !uri.hasScheme || !uri.hasAuthority) {
+      _recordLog('图片预览地址无效', level: DeveloperLogLevel.warning);
+      return null;
+    }
+    final stopwatch = Stopwatch()..start();
+    try {
+      final file = await (widget.imageCache ?? DiskImageCache.instance).getFile(
+        uri,
+        sourceKey: widget.sourceKey,
+        headers: widget.headers,
+      );
+      _recordLog(
+        '图片预览加载完成 source=${widget.sourceKey ?? 'unknown'} '
+        'elapsedMs=${stopwatch.elapsedMilliseconds}',
+      );
+      return file;
+    } catch (error, stackTrace) {
+      _recordLog(
+        '图片预览加载失败 source=${widget.sourceKey ?? 'unknown'} '
+        'errorType=${error.runtimeType} '
+        'elapsedMs=${stopwatch.elapsedMilliseconds}',
+        level: DeveloperLogLevel.warning,
+        error: error,
+        stackTrace: stackTrace,
+      );
+      rethrow;
+    }
+  }
+
+  void _recordLog(
+    String message, {
+    DeveloperLogLevel level = DeveloperLogLevel.info,
+    Object? error,
+    StackTrace? stackTrace,
+  }) {
+    final logs = widget.developerLogs;
+    if (logs == null) return;
+    unawaited(
+      logs
+          .record(
+            '媒体图片 track=${widget.track.trackKey} $message',
+            level: level,
+            error: error,
+            stackTrace: stackTrace,
+          )
+          .catchError((_) {}),
     );
   }
 
@@ -76,20 +141,22 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
       appBar: AppBar(
         title: Text(widget.track.title),
         actions: [
-          IconButton(
-            tooltip: '缩小',
-            icon: const Icon(Icons.remove),
-            onPressed: () => _zoomBy(0.8),
-          ),
-          IconButton(
-            tooltip: '放大',
-            icon: const Icon(Icons.add),
-            onPressed: () => _zoomBy(1.25),
-          ),
-          IconButton(
-            tooltip: '重置缩放',
-            icon: const Icon(Icons.fit_screen_outlined),
-            onPressed: _reset,
+          _translationAction(context),
+          PopupMenuButton<String>(
+            key: const ValueKey('image-export-menu'),
+            tooltip: '导出图片',
+            onSelected: (value) {
+              switch (value) {
+                case 'gallery':
+                  unawaited(_saveToGallery());
+                case 'directory':
+                  unawaited(_exportToDirectory());
+              }
+            },
+            itemBuilder: (context) => const [
+              PopupMenuItem<String>(value: 'gallery', child: Text('保存到相册')),
+              PopupMenuItem<String>(value: 'directory', child: Text('导出到指定目录')),
+            ],
           ),
         ],
       ),
@@ -138,11 +205,23 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
                                 child: CircularProgressIndicator(),
                               );
                             }
-                            return Image.file(
-                              file,
-                              fit: BoxFit.contain,
-                              filterQuality: FilterQuality.high,
-                              errorBuilder: (_, _, _) => _imageError(),
+                            return Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                Image.file(
+                                  file,
+                                  fit: BoxFit.contain,
+                                  filterQuality: FilterQuality.high,
+                                  errorBuilder: (_, _, _) => _imageError(),
+                                ),
+                                if (_showTranslatedImage)
+                                  ..._buildTranslationOverlays(
+                                    Size(
+                                      constraints.maxWidth,
+                                      constraints.maxHeight,
+                                    ),
+                                  ),
+                              ],
                             );
                           },
                         ),
@@ -171,6 +250,10 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
           onPressed: () => setState(() {
             _imageRevision++;
             _imageFile = _loadImage();
+            _translatedBlocks = const [];
+            _translatedTextByOriginal = const {};
+            _sourceImageSize = null;
+            _showTranslatedImage = false;
           }),
           icon: const Icon(Icons.refresh),
           label: const Text('重新加载'),
@@ -179,15 +262,288 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
     ),
   );
 
-  void _zoomBy(double factor) {
-    final current = _transformation.value.getMaxScaleOnAxis();
-    final target = (current * factor).clamp(1.0, 8.0);
-    final center = Offset(_viewportSize.width / 2, _viewportSize.height / 2);
-    _transformation.value = _transformation.value.clone()
-      ..translate(center.dx, center.dy)
-      ..scale(target / current)
-      ..translate(-center.dx, -center.dy);
+  Widget _translationAction(BuildContext context) {
+    final service = TranslationServiceScope.maybeOf(context);
+    final hasTranslation = _translatedTextByOriginal.isNotEmpty;
+    final tooltip = _translationInProgress
+        ? '正在翻译图片文字'
+        : hasTranslation
+        ? (_showTranslatedImage ? '显示原图文字' : '显示图片译文')
+        : '翻译图片文字';
+    return IconButton(
+      key: const ValueKey('image-translate'),
+      tooltip: tooltip,
+      onPressed: _translationInProgress
+          ? null
+          : hasTranslation
+          ? () => setState(() => _showTranslatedImage = !_showTranslatedImage)
+          : service == null
+          ? null
+          : _translateImageText,
+      icon: _translationInProgress
+          ? const SizedBox.square(
+              dimension: 20,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : Icon(
+              hasTranslation
+                  ? Icons.translate_rounded
+                  : Icons.g_translate_outlined,
+            ),
+    );
   }
+
+  Future<void> _saveToGallery() async {
+    final stopwatch = Stopwatch()..start();
+    _recordLog('图片保存到相册开始');
+    try {
+      final file = await _imageFile;
+      if (file == null) throw const FormatException('图片尚未加载完成');
+      final bytes = await file.readAsBytes();
+      final fileName = _exportFileName(file);
+      final uri = await externalFileExportService.saveImageToGallery(
+        fileName: fileName,
+        mimeType: _mimeTypeFor(fileName),
+        bytes: bytes,
+      );
+      _recordLog(
+        '图片保存到相册完成 fileName=$fileName '
+        'bytes=${bytes.length} elapsedMs=${stopwatch.elapsedMilliseconds}',
+      );
+      if (!mounted) return;
+      _showMessage(uri == null ? '图片未保存到相册' : '图片已保存到相册');
+    } catch (error, stackTrace) {
+      _recordLog(
+        '图片保存到相册失败 errorType=${error.runtimeType} '
+        'elapsedMs=${stopwatch.elapsedMilliseconds}',
+        level: DeveloperLogLevel.warning,
+        error: error,
+        stackTrace: stackTrace,
+      );
+      if (!mounted) return;
+      _showMessage('保存到相册失败：$error');
+    }
+  }
+
+  Future<void> _exportToDirectory() async {
+    final stopwatch = Stopwatch()..start();
+    _recordLog('图片导出到指定目录开始');
+    try {
+      final file = await _imageFile;
+      if (file == null) throw const FormatException('图片尚未加载完成');
+      final uri = await externalFileExportService.copyFile(file);
+      _recordLog('图片导出到指定目录完成 elapsedMs=${stopwatch.elapsedMilliseconds}');
+      if (!mounted) return;
+      _showMessage(uri == null ? '未导出图片' : '图片已导出到指定目录');
+    } catch (error, stackTrace) {
+      _recordLog(
+        '图片导出到指定目录失败 errorType=${error.runtimeType} '
+        'elapsedMs=${stopwatch.elapsedMilliseconds}',
+        level: DeveloperLogLevel.warning,
+        error: error,
+        stackTrace: stackTrace,
+      );
+      if (!mounted) return;
+      _showMessage('导出图片失败：$error');
+    }
+  }
+
+  String _exportFileName(File file) {
+    final sourceName = file.uri.pathSegments.isEmpty
+        ? ''
+        : file.uri.pathSegments.last;
+    if (sourceName.isNotEmpty && sourceName.contains('.')) return sourceName;
+    final title = widget.track.title.trim();
+    return title.isEmpty ? 'image.jpg' : '$title.jpg';
+  }
+
+  String _mimeTypeFor(String fileName) {
+    final extension = fileName.split('.').last.toLowerCase();
+    return switch (extension) {
+      'png' => 'image/png',
+      'webp' => 'image/webp',
+      'gif' => 'image/gif',
+      'bmp' => 'image/bmp',
+      'avif' => 'image/avif',
+      _ => 'image/jpeg',
+    };
+  }
+
+  Future<void> _translateImageText() async {
+    final translationService = TranslationServiceScope.maybeOf(context);
+    if (translationService == null || _translationInProgress) return;
+    final stopwatch = Stopwatch()..start();
+    _recordLog('图片文字翻译开始');
+    setState(() => _translationInProgress = true);
+    try {
+      final ocrStatus = await _imageOcr.status();
+      if (!ocrStatus.supported) {
+        _showMessage('当前设备不支持日文图片 OCR');
+        return;
+      }
+      if (!ocrStatus.available) {
+        _showMessage('请先在设置中下载日文图片 OCR 模型');
+        return;
+      }
+      final imageFile = await _imageFile;
+      if (imageFile == null) {
+        _showMessage('图片尚未加载完成');
+        return;
+      }
+      final sourceSize = await _readImageSize(imageFile);
+      final recognizedBlocks = await _imageOcr.recognize(imageFile);
+      final japaneseBlocks = recognizedBlocks
+          .where((block) => _containsJapaneseImageText(block.text))
+          .toList(growable: false);
+      if (japaneseBlocks.isEmpty) {
+        _showMessage('图片中没有识别到日文文字');
+        return;
+      }
+
+      // OCR can return the same label more than once. Translate each distinct
+      // line once, while keeping every original box available for the overlay.
+      final distinctTexts = japaneseBlocks
+          .map((block) => block.text.trim())
+          .where((text) => text.isNotEmpty)
+          .toSet()
+          .toList(growable: false);
+      final translatedTextByOriginal = <String, String>{};
+      const batchSize = 4;
+      for (var offset = 0; offset < distinctTexts.length; offset += batchSize) {
+        final batch = distinctTexts.skip(offset).take(batchSize).toList();
+        final translated = await Future.wait(
+          batch.map(
+            (text) => translationService.translate(text, sourceLanguage: 'ja'),
+          ),
+        );
+        for (var index = 0; index < batch.length; index++) {
+          translatedTextByOriginal[batch[index]] = translated[index].trim();
+        }
+      }
+      final hasVisibleTranslation = translatedTextByOriginal.entries.any(
+        (entry) => entry.value.isNotEmpty && entry.value != entry.key,
+      );
+      if (!hasVisibleTranslation) {
+        _showMessage('没有获得可显示的译文');
+        return;
+      }
+      if (!mounted) return;
+      setState(() {
+        _sourceImageSize = sourceSize;
+        _translatedBlocks = japaneseBlocks;
+        _translatedTextByOriginal = translatedTextByOriginal;
+        _showTranslatedImage = true;
+      });
+      _recordLog(
+        '图片文字翻译完成 blocks=${japaneseBlocks.length} '
+        'distinct=${distinctTexts.length} '
+        'elapsedMs=${stopwatch.elapsedMilliseconds}',
+      );
+    } catch (error, stackTrace) {
+      _recordLog(
+        '图片文字翻译失败 errorType=${error.runtimeType} '
+        'elapsedMs=${stopwatch.elapsedMilliseconds}',
+        level: DeveloperLogLevel.warning,
+        error: error,
+        stackTrace: stackTrace,
+      );
+      _showMessage('图片文字翻译失败：$error');
+    } finally {
+      if (mounted) setState(() => _translationInProgress = false);
+    }
+  }
+
+  Future<Size> _readImageSize(File file) async {
+    final resolver = widget.imageSizeResolver;
+    if (resolver != null) return resolver(file);
+    final buffer = await ui.ImmutableBuffer.fromFilePath(file.path);
+    final codec = await ui.instantiateImageCodecFromBuffer(buffer);
+    try {
+      final frame = await codec.getNextFrame();
+      final size = Size(
+        frame.image.width.toDouble(),
+        frame.image.height.toDouble(),
+      );
+      frame.image.dispose();
+      return size;
+    } finally {
+      codec.dispose();
+      buffer.dispose();
+    }
+  }
+
+  List<Widget> _buildTranslationOverlays(Size viewportSize) {
+    final sourceSize = _sourceImageSize;
+    if (sourceSize == null ||
+        sourceSize.isEmpty ||
+        viewportSize.isEmpty ||
+        _translatedBlocks.isEmpty) {
+      return const [];
+    }
+    final scale = math.min(
+      viewportSize.width / sourceSize.width,
+      viewportSize.height / sourceSize.height,
+    );
+    final renderedWidth = sourceSize.width * scale;
+    final renderedHeight = sourceSize.height * scale;
+    final imageLeft = (viewportSize.width - renderedWidth) / 2;
+    final imageTop = (viewportSize.height - renderedHeight) / 2;
+    final overlays = <Widget>[];
+    for (var index = 0; index < _translatedBlocks.length; index++) {
+      final block = _translatedBlocks[index];
+      final translated = _translatedTextByOriginal[block.text.trim()];
+      if (translated == null ||
+          translated.isEmpty ||
+          translated == block.text.trim()) {
+        continue;
+      }
+      final left = imageLeft + block.left * scale;
+      final top = imageTop + block.top * scale;
+      final width = block.width * scale;
+      final height = block.height * scale;
+      if (width <= 0 || height <= 0) continue;
+      overlays.add(
+        Positioned(
+          key: ValueKey('image-translation-overlay-$index'),
+          left: left,
+          top: top,
+          width: width,
+          height: height,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: const Color(0xE6000000),
+              borderRadius: BorderRadius.circular(2),
+            ),
+            child: Center(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  translated,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+    return overlays;
+  }
+
+  void _showMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  bool _containsJapaneseImageText(String text) =>
+      RegExp(r'[\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff]')
+          .hasMatch(text);
 
   void _toggleDoubleTapZoom() {
     final current = _transformation.value.getMaxScaleOnAxis();
@@ -199,8 +555,8 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
         _doubleTapPosition ??
         Offset(_viewportSize.width / 2, _viewportSize.height / 2);
     _transformation.value = Matrix4.identity()
-      ..translate(point.dx, point.dy)
-      ..scale(2.5)
-      ..translate(-point.dx, -point.dy);
+      ..translateByDouble(point.dx, point.dy, 0, 1)
+      ..scaleByDouble(2.5, 2.5, 1, 1)
+      ..translateByDouble(-point.dx, -point.dy, 0, 1);
   }
 }

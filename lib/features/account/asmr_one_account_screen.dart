@@ -51,18 +51,26 @@ class _AsmrOneAccountScreenState extends State<AsmrOneAccountScreen> {
             Text('ASMR.ONE 账户', style: Theme.of(context).textTheme.titleLarge),
             const SizedBox(height: 16),
             if (widget.controller.token == null) ...[
-              TextField(
-                key: const ValueKey('asmr-one-name'),
-                controller: _name,
-                decoration: const InputDecoration(labelText: '用户名'),
-                textInputAction: TextInputAction.next,
-              ),
-              TextField(
-                key: const ValueKey('asmr-one-password'),
-                controller: _password,
-                decoration: const InputDecoration(labelText: '密码'),
-                obscureText: true,
-                onSubmitted: (_) => _login(),
+              AutofillGroup(
+                child: Column(
+                  children: [
+                    TextField(
+                      key: const ValueKey('asmr-one-name'),
+                      controller: _name,
+                      decoration: const InputDecoration(labelText: '用户名'),
+                      autofillHints: const [AutofillHints.username],
+                      textInputAction: TextInputAction.next,
+                    ),
+                    TextField(
+                      key: const ValueKey('asmr-one-password'),
+                      controller: _password,
+                      decoration: const InputDecoration(labelText: '密码'),
+                      autofillHints: const [AutofillHints.password],
+                      obscureText: true,
+                      onSubmitted: (_) => _login(),
+                    ),
+                  ],
+                ),
               ),
               const SizedBox(height: 12),
               FilledButton(

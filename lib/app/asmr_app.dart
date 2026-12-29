@@ -3,6 +3,7 @@ import 'package:dynamic_color/dynamic_color.dart';
 
 import 'main_shell.dart';
 import '../features/settings/app_settings_scope.dart';
+import '../features/settings/translation_service_scope.dart';
 
 ThemeMode themeModeFor(String? value) => switch (value) {
   'light' => ThemeMode.light,
@@ -23,15 +24,25 @@ class AsmrApp extends StatelessWidget {
             workRepository: dependencies!.workRepository,
             earaRepository: dependencies!.earaRepository,
             asmrOneRepository: dependencies!.asmrOneRepository,
+            japaneseAsmr: dependencies!.japaneseAsmr,
             accountController: dependencies!.accountController,
             sessionStore: dependencies!.sessionStore,
             settingsController: dependencies!.settingsController,
+            translationCredentials: dependencies!.translationCredentials,
+            translationService: dependencies!.translationService,
             audioPlaybackService: dependencies!.audioPlaybackService,
+            storageManagement: dependencies!.storageManagement,
             developerLogs: dependencies!.developerLogs,
           );
-    final home = settings == null
+    final shellHome = settings == null
         ? shell
         : AppSettingsScope(controller: settings, child: shell);
+    final home = dependencies?.translationService == null
+        ? shellHome
+        : TranslationServiceScope(
+            service: dependencies!.translationService!,
+            child: shellHome,
+          );
     return DynamicColorBuilder(
       builder: (lightDynamic, darkDynamic) => AnimatedBuilder(
         animation: settings ?? _NoListenable.instance,

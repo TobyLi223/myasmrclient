@@ -3,33 +3,48 @@ import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
-import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
 import 'developer_log.dart';
+import 'detail_navigation_gate.dart';
 import '../data/local/app_database.dart';
 import '../data/local/account_session_store.dart';
+import '../data/local/disk_image_cache.dart';
+import '../data/local/japanese_asmr_cache.dart';
+import '../data/local/translation_credential_store.dart';
+import '../data/translation_service.dart';
 import '../data/local/work_repository.dart';
 import '../data/local/app_settings_repository.dart';
 import 'route_names.dart';
+import '../data/remote/app_http_client.dart';
 import '../data/remote/asmr_one_repository.dart';
 import '../data/remote/eara_repository.dart';
+import '../data/remote/japanese_asmr_repository.dart';
 import '../domain/media_auth_policy.dart';
 import '../domain/work.dart';
 import '../features/account/asmr_one_account_controller.dart';
 import '../features/discover/discover_controller.dart';
+import '../features/discover/japanese_asmr_catalog.dart';
 import '../features/library/library_controller.dart';
 import '../features/settings/app_settings_controller.dart';
+import '../features/work/work_detail_screen.dart';
 
 import '../features/discover/discover_screen.dart';
 import '../features/player/audio_playback_service.dart';
+import '../features/player/playback_audio_cache.dart';
 import '../features/player/mini_player.dart';
 import '../features/player/full_player_screen.dart';
 import '../features/player/player_layout.dart';
+import '../features/player/player_route.dart';
 import '../features/player/playback_controller.dart';
 import '../features/saved/saved_screen.dart';
+import '../features/media/image_ocr_service.dart';
+import '../features/media/media_download_service.dart';
+import '../features/media/external_file_export_service.dart';
 import '../features/settings/settings_screen.dart';
-import '../widgets/burn_in_protection_overlay.dart';
+import '../features/settings/storage_management_service.dart';
+import '../features/settings/translation_service_scope.dart';
+import '../features/work/japanese_asmr_browser.dart';
 import '../widgets/glass_surface.dart';
 
 class MainShell extends StatefulWidget {
@@ -38,19 +53,27 @@ class MainShell extends StatefulWidget {
     this.workRepository,
     this.earaRepository,
     this.asmrOneRepository,
+    this.japaneseAsmr,
     this.accountController,
     this.sessionStore,
     this.settingsController,
+    this.translationCredentials,
+    this.translationService,
     this.audioPlaybackService,
+    this.storageManagement,
     this.developerLogs,
   });
   final WorkRepository? workRepository;
   final EaraRepository? earaRepository;
   final AsmrOneRepository? asmrOneRepository;
+  final JapaneseAsmrCatalog? japaneseAsmr;
   final AsmrOneAccountController? accountController;
   final AccountSessionStore? sessionStore;
   final AppSettingsController? settingsController;
+  final TranslationCredentialStore? translationCredentials;
+  final TranslationService? translationService;
   final AudioPlaybackService? audioPlaybackService;
+  final StorageManagementService? storageManagement;
   final DeveloperLogService? developerLogs;
 
   @override
@@ -68,8 +91,11 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   late final DiscoverController? _feed;
   late final PlaybackController? _playback;
   late final AppSettingsController? _settings;
+  late final AudioFocusConfigurable? _audioFocusConfigurable;
+  late final AudioSettingsConfigurable? _audioSettingsConfigurable;
   String? _appliedDefaultSource;
   String? _appliedSourceServer;
+  PageRoute<void>? _fullPlayerRoute;
   @override
   void initState() {
     super.initState();
@@ -78,27 +104,36 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     final source = widget.earaRepository;
     final asmrOne = widget.asmrOneRepository;
     _settings = widget.settingsController;
-    if (_settings != null) unawaited(_settings.load());
+    if (_settings != null && !_settings.loaded) unawaited(_settings.load());
     if (widget.accountController != null) {
       unawaited(widget.accountController!.loadSession());
     }
-    _playback = works == null
+    final audioPlaybackService = works == null
+        ? null
+        : widget.audioPlaybackService ?? JustAudioPlaybackService.production();
+    _audioFocusConfigurable = audioPlaybackService is AudioFocusConfigurable
+        ? audioPlaybackService as AudioFocusConfigurable
+        : null;
+    _audioSettingsConfigurable =
+        audioPlaybackService is AudioSettingsConfigurable
+        ? audioPlaybackService as AudioSettingsConfigurable
+        : null;
+    _playback = audioPlaybackService == null
         ? null
         : PlaybackController(
-            works: works,
-            audio:
-                widget.audioPlaybackService ??
-                JustAudioPlaybackService.production(),
+            works: works!,
+            audio: audioPlaybackService,
             autoNext: () => _settings?.settings.autoNext ?? true,
             developerLogs: widget.developerLogs,
-            headersForTrack: (track) async {
-              return _mediaHeaders(track.sourceKey, Uri.parse(track.uri));
-            },
+            headersForMedia: _mediaHeaders,
           );
     if (works == null) {
       _library = null;
     } else {
-      final library = LibraryController(works: works);
+      final library = LibraryController(
+        works: works,
+        developerLogs: widget.developerLogs,
+      );
       _library = library;
       widget.accountController?.onCloudFavoritesChanged = library.load;
       library.load();
@@ -108,6 +143,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         : DiscoverController(
             source: source,
             asmrOneSource: asmrOne,
+            japaneseAsmr: widget.japaneseAsmr,
             account: widget.accountController,
             settings: _settings,
             works: works,
@@ -117,6 +153,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       _settings.addListener(_applyDefaultSource);
       _applyDefaultSource();
     }
+    _settings?.addListener(_applyAudioFocusSetting);
+    _settings?.addListener(_applyAudioSettings);
+    _applyAudioFocusSetting();
+    _applyAudioSettings();
   }
 
   void _applyDefaultSource() {
@@ -140,6 +180,66 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     }
   }
 
+  void _applyAudioFocusSetting() {
+    final settings = _settings;
+    final audio = _audioFocusConfigurable;
+    if (settings == null || audio == null || !settings.loaded) return;
+    unawaited(
+      _applyAudioFocusSettingAsync(audio, settings.settings.ignoreAudioFocus),
+    );
+  }
+
+  void _applyAudioSettings() {
+    final settings = _settings;
+    final audio = _audioSettingsConfigurable;
+    if (settings == null || audio == null || !settings.loaded) return;
+    final current = settings.settings;
+    unawaited(_applyAudioSettingsAsync(audio, current));
+  }
+
+  Future<void> _applyAudioFocusSettingAsync(
+    AudioFocusConfigurable audio,
+    bool ignoreAudioFocus,
+  ) async {
+    try {
+      await audio.setIgnoreAudioFocus(ignoreAudioFocus);
+    } on Object catch (error, stackTrace) {
+      await recordDeveloperLog(
+        widget.developerLogs,
+        '音频焦点设置应用失败 ignoreAudioFocus=$ignoreAudioFocus',
+        level: DeveloperLogLevel.warning,
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+
+  Future<void> _applyAudioSettingsAsync(
+    AudioSettingsConfigurable audio,
+    AppSettings current,
+  ) async {
+    try {
+      await Future.wait([
+        audio.setPlaybackSpeed(current.playbackSpeed),
+        audio.setVolumeMultiplier(current.volumeMultiplier),
+        audio.setChannelModes(
+          reverseChannels: current.reverseChannels,
+          mergeChannels: current.mergeChannels,
+        ),
+      ]);
+    } on Object catch (error, stackTrace) {
+      await recordDeveloperLog(
+        widget.developerLogs,
+        '音频设置应用失败 speed=${current.playbackSpeed} '
+        'volume=${current.volumeMultiplier} reverse=${current.reverseChannels} '
+        'merge=${current.mergeChannels}',
+        level: DeveloperLogLevel.warning,
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+
   void _onContentRoutesChanged(bool workDetailOnStack) {
     if (!mounted || _workDetailOnStack == workDetailOnStack) return;
     setState(() => _workDetailOnStack = workDetailOnStack);
@@ -153,6 +253,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     _feed?.dispose();
     widget.accountController?.dispose();
     _playback?.dispose();
+    _settings?.removeListener(_applyAudioFocusSetting);
+    _settings?.removeListener(_applyAudioSettings);
     _settings?.dispose();
     super.dispose();
   }
@@ -168,7 +270,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final safeAreaBottom = MediaQuery.paddingOf(context).bottom;
-    return AnnotatedRegion<SystemUiOverlayStyle>(
+    final shell = AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle(
         statusBarColor: Colors.transparent,
         systemNavigationBarColor: Colors.transparent,
@@ -188,58 +290,69 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              Navigator(
-                key: _contentNavigatorKey,
-                observers: [_contentRouteObserver],
-                onGenerateRoute: (settings) => MaterialPageRoute<void>(
-                  settings: settings,
-                  builder: (_) => PageView(
-                    key: const ValueKey('main-shell-pages'),
-                    controller: _mainPageController,
-                    onPageChanged: (index) {
-                      if (_selectedIndex != index) {
-                        setState(() => _selectedIndex = index);
-                      }
-                    },
-                    children: [
-                      _KeepAlivePage(
-                        child: DiscoverScreen(
-                          key: const ValueKey('home-feed'),
-                          controller: _feed,
-                          account: widget.accountController,
-                          library: _library,
-                          playback: _playback,
-                          mediaHeaders: _mediaHeaders,
-                          settings: _settings,
-                          isFeedPage: true,
+              NavigatorPopHandler<void>(
+                onPopWithResult: (_) =>
+                    _contentNavigatorKey.currentState?.pop(),
+                child: Navigator(
+                  key: _contentNavigatorKey,
+                  observers: [_contentRouteObserver],
+                  onGenerateRoute: (settings) => MaterialPageRoute<void>(
+                    settings: settings,
+                    builder: (_) => PageView(
+                      key: const ValueKey('main-shell-pages'),
+                      controller: _mainPageController,
+                      onPageChanged: (index) {
+                        FocusManager.instance.primaryFocus?.unfocus();
+                        if (_selectedIndex != index) {
+                          setState(() => _selectedIndex = index);
+                        }
+                      },
+                      children: [
+                        _KeepAlivePage(
+                          child: DiscoverScreen(
+                            key: const ValueKey('home-feed'),
+                            controller: _feed,
+                            account: widget.accountController,
+                            library: _library,
+                            playback: _playback,
+                            mediaHeaders: _mediaHeaders,
+                            settings: _settings,
+                            onSwipePastLastPage: () => _selectMainPage(1),
+                            isFeedPage: true,
+                          ),
                         ),
-                      ),
-                      _KeepAlivePage(
-                        child: _library == null
-                            ? const SavedScreen()
-                            : SavedScreen(
-                                controller: _library,
-                                account: widget.accountController,
-                                playback: _playback,
-                                mediaHeaders: _mediaHeaders,
-                                settings: _settings,
-                                onLoadSourceTracks: _feed?.openWork,
-                                onTagTap: (tag) {
-                                  _feed?.search(tag);
-                                  _selectMainPage(0);
-                                },
-                              ),
-                      ),
-                      _KeepAlivePage(
-                        child: SettingsScreen(
-                          account: widget.accountController,
-                          defaultDiscoverySource:
-                              _feed?.selectedSource ?? 'eara',
-                          controller: _settings,
-                          developerLogs: widget.developerLogs,
+                        _KeepAlivePage(
+                          child: _library == null
+                              ? const SavedScreen()
+                              : SavedScreen(
+                                  controller: _library,
+                                  account: widget.accountController,
+                                  playback: _playback,
+                                  mediaHeaders: _mediaHeaders,
+                                  settings: _settings,
+                                  developerLogs: widget.developerLogs,
+                                  onLoadSourceTracks: _feed?.openWork,
+                                  earaRepository: widget.earaRepository,
+                                  onTagTap: (tag) {
+                                    _feed?.search(tag);
+                                    _selectMainPage(0);
+                                  },
+                                ),
                         ),
-                      ),
-                    ],
+                        _KeepAlivePage(
+                          child: SettingsScreen(
+                            account: widget.accountController,
+                            defaultDiscoverySource:
+                                _feed?.selectedSource ?? 'eara',
+                            controller: _settings,
+                            developerLogs: widget.developerLogs,
+                            translationCredentials:
+                                widget.translationCredentials,
+                            storageManagement: widget.storageManagement,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -265,15 +378,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     ),
                   ),
                 ),
-              if (_settings != null)
-                AnimatedBuilder(
-                  animation: Listenable.merge([_settings, ?_playback]),
-                  builder: (context, _) => BurnInProtectionOverlay(
-                    enabled: _settings.settings.burnInProtection,
-                    isPlaying: _playback?.isPlaying ?? false,
-                    child: const SizedBox.expand(),
-                  ),
-                ),
             ],
           ),
         ),
@@ -292,18 +396,19 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         ),
       ),
     );
+    final translationService = widget.translationService;
+    return translationService == null
+        ? shell
+        : TranslationServiceScope(service: translationService, child: shell);
   }
 
   void _selectMainPage(int index) {
     final target = index.clamp(0, 2);
     if (target == _selectedIndex) return;
+    FocusManager.instance.primaryFocus?.unfocus();
     setState(() => _selectedIndex = target);
     if (_mainPageController.hasClients) {
-      _mainPageController.animateToPage(
-        target,
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOutCubic,
-      );
+      _mainPageController.jumpToPage(target);
     }
   }
 
@@ -317,18 +422,80 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         : {'authorization': 'Bearer $token'};
   }
 
-  void _openFullPlayer() {
+  Future<void> _openFullPlayer() async {
     final playback = _playback;
-    if (playback == null || playback.currentTrack == null) return;
-    Navigator.of(context, rootNavigator: true).push(
-      MaterialPageRoute<void>(
-        builder: (_) => FullPlayerScreen(
-          controller: playback,
-          onFavorite: _setPlaybackFavorite,
-          isFavorite: _playbackFavoriteStatus,
-        ),
-      ),
+    if (playback == null ||
+        playback.currentTrack == null ||
+        _fullPlayerRoute != null) {
+      return;
+    }
+    final route = buildFullPlayerRoute((_) {
+      final player = FullPlayerScreen(
+        controller: playback,
+        onFavorite: _setPlaybackFavorite,
+        isFavorite: _playbackFavoriteStatus,
+        onOpenWorkDetails: _openPlaybackWorkDetails,
+      );
+      final translations = widget.translationService;
+      return translations == null
+          ? player
+          : TranslationServiceScope(service: translations, child: player);
+    });
+    _fullPlayerRoute = route;
+    unawaited(
+      route.completed.then<void>((_) {
+        if (identical(_fullPlayerRoute, route)) _fullPlayerRoute = null;
+      }),
     );
+    await Navigator.of(context, rootNavigator: true).push(route);
+  }
+
+  Future<void> _openPlaybackWorkDetails() async {
+    final playback = _playback;
+    final track = playback?.currentTrack;
+    final repository = widget.workRepository;
+    if (playback == null ||
+        track == null ||
+        track.rj.trim().isEmpty ||
+        repository == null) {
+      return;
+    }
+
+    final navigationKey = '${track.sourceKey}:${track.sourceId}';
+    if (!DetailNavigationGate.shared.tryEnter(navigationKey)) return;
+    try {
+      final work = await repository.getWork(track.rj);
+      if (!mounted || work == null) return;
+      await Navigator.of(context, rootNavigator: true).push<void>(
+        MaterialPageRoute<void>(
+          settings: const RouteSettings(name: workDetailRouteName),
+          builder: (_) => WorkDetailScreen(
+            work: work,
+            repository: repository,
+            onChanged: () async {
+              await _library?.load();
+            },
+            playback: playback,
+            initialSourceKey: track.sourceKey,
+            onLoadSourceTracks: _feed?.openWork,
+            onLoadSimilarWorks: widget.earaRepository == null
+                ? null
+                : (work) async =>
+                      (await widget.earaRepository!.recommendationsForWork(
+                        work,
+                      )).items,
+            onFindAsmrOneWorkByRj: _feed?.findAsmrOneWorkByRj,
+            mediaHeaders: _mediaHeaders,
+            account: widget.accountController,
+            favoriteSourceKey: track.sourceKey,
+            developerLogs: widget.developerLogs,
+            translationService: widget.translationService,
+          ),
+        ),
+      );
+    } finally {
+      DetailNavigationGate.shared.leave(navigationKey);
+    }
   }
 
   bool _playbackFavoriteStatus(String rj) {
@@ -374,62 +541,148 @@ class _GlassNavigationBar extends StatelessWidget {
   final int selectedIndex;
   final ValueChanged<int> onDestinationSelected;
 
-  Widget _dockIcon(IconData icon) =>
-      Transform.translate(offset: const Offset(0, 2), child: Icon(icon));
+  Widget _dockDestination(
+    BuildContext context, {
+    required int index,
+    required IconData icon,
+    required IconData selectedIcon,
+    required String label,
+  }) {
+    final selected = selectedIndex == index;
+    return Expanded(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final indicatorWidth = constraints.maxWidth.clamp(48.0, 64.0);
+          return Center(
+            child: TextButton(
+              key: ValueKey('navigation-$label'),
+              onPressed: () => onDestinationSelected(index),
+              clipBehavior: Clip.antiAlias,
+              style: ButtonStyle(
+                fixedSize: WidgetStatePropertyAll(
+                  Size(indicatorWidth, _dockIndicatorHeight),
+                ),
+                minimumSize: const WidgetStatePropertyAll(Size(48, 40)),
+                maximumSize: WidgetStatePropertyAll(
+                  Size(constraints.maxWidth, 40),
+                ),
+                padding: const WidgetStatePropertyAll(EdgeInsets.zero),
+                tapTargetSize: MaterialTapTargetSize.padded,
+                shape: const WidgetStatePropertyAll(StadiumBorder()),
+                foregroundColor: WidgetStatePropertyAll(
+                  Theme.of(context).colorScheme.onSurface,
+                ),
+                splashFactory: NoSplash.splashFactory,
+                animationDuration: Duration.zero,
+                overlayColor: WidgetStateProperty.resolveWith((states) {
+                  if (states.contains(WidgetState.pressed)) {
+                    return Theme.of(context).colorScheme.onSurface
+                        .withValues(alpha: 0.10);
+                  }
+                  if (states.contains(WidgetState.focused) ||
+                      states.contains(WidgetState.hovered)) {
+                    return Theme.of(context).colorScheme.onSurface
+                        .withValues(alpha: 0.06);
+                  }
+                  return Colors.transparent;
+                }),
+              ),
+              child: _dockIcon(
+                context,
+                selected ? selectedIcon : icon,
+                label,
+                selected: selected,
+                width: indicatorWidth,
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  static const double _dockIndicatorHeight = 32;
+  static const double _dockIconSize = 24;
+
+  Widget _dockIcon(
+    BuildContext context,
+    IconData icon,
+    String label, {
+    required bool selected,
+    required double width,
+  }) => SizedBox(
+    width: width,
+    height: _dockIndicatorHeight,
+    child: AnimatedContainer(
+      key: selected ? ValueKey('navigation-indicator-$label') : null,
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeInOutCubic,
+      decoration: BoxDecoration(
+        color: selected
+            ? Theme.of(context).colorScheme.primary.withValues(alpha: 0.56)
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(_dockIndicatorHeight / 2),
+      ),
+      child: Center(child: Icon(icon, size: _dockIconSize)),
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final safeAreaBottom = MediaQuery.paddingOf(context).bottom;
     return SizedBox(
       height: mainShellNavigationBarHeight + safeAreaBottom,
       child: Padding(
         padding: EdgeInsets.fromLTRB(16, 8, 16, 8 + safeAreaBottom),
-        child: GlassSurface(
-          borderRadius: 28,
-          blurSigma: 24,
-          color: Colors.white.withValues(alpha: isDark ? 0.09 : 0.16),
-          child: NavigationBarTheme(
-            data: NavigationBarThemeData(
-              height: 56,
-              backgroundColor: Colors.transparent,
-              surfaceTintColor: Colors.transparent,
-              shadowColor: Colors.transparent,
-              elevation: 0,
-              indicatorColor: colors.primary.withValues(alpha: 0.16),
-              indicatorShape: const StadiumBorder(),
-              labelTextStyle: WidgetStatePropertyAll(
-                Theme.of(context).textTheme.labelSmall
-                    ?.copyWith(fontSize: 10, height: 1),
+        child: SizedBox(
+          height: 48,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              Align(
+                alignment: Alignment.center,
+                child: SizedBox(
+                  key: const ValueKey('navigation-surface'),
+                  height: 45,
+                  width: double.infinity,
+                  child: GlassSurface(
+                    borderRadius: 24,
+                    blurSigma: 24,
+                    color: Colors.white.withValues(alpha: isDark ? 0.09 : 0.16),
+                    child: const SizedBox.expand(),
+                  ),
+                ),
               ),
-              labelPadding: EdgeInsets.zero,
-            ),
-            child: NavigationBar(
-              key: const ValueKey('navigation-dock'),
-              selectedIndex: selectedIndex,
-              onDestinationSelected: onDestinationSelected,
-              destinations: [
-                NavigationDestination(
-                  key: ValueKey('navigation-主页'),
-                  icon: _dockIcon(Icons.library_music_outlined),
-                  selectedIcon: _dockIcon(Icons.library_music),
-                  label: '主页',
+              RepaintBoundary(
+                child: Row(
+                  key: const ValueKey('navigation-dock'),
+                  children: [
+                    _dockDestination(
+                      context,
+                      index: 0,
+                      icon: Icons.library_music_outlined,
+                      selectedIcon: Icons.library_music,
+                      label: '主页',
+                    ),
+                    _dockDestination(
+                      context,
+                      index: 1,
+                      icon: Icons.bookmark_border,
+                      selectedIcon: Icons.bookmark,
+                      label: '收藏',
+                    ),
+                    _dockDestination(
+                      context,
+                      index: 2,
+                      icon: Icons.settings_outlined,
+                      selectedIcon: Icons.settings,
+                      label: '设置',
+                    ),
+                  ],
                 ),
-                NavigationDestination(
-                  key: ValueKey('navigation-收藏'),
-                  icon: _dockIcon(Icons.bookmark_border),
-                  selectedIcon: _dockIcon(Icons.bookmark),
-                  label: '收藏',
-                ),
-                NavigationDestination(
-                  key: ValueKey('navigation-设置'),
-                  icon: _dockIcon(Icons.settings_outlined),
-                  selectedIcon: _dockIcon(Icons.settings),
-                  label: '设置',
-                ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       ),
@@ -499,22 +752,63 @@ class _ContentRouteObserver extends NavigatorObserver {
   }
 }
 
-Future<AsmrAppDependencies> createProductionDependencies() async {
-  final database = await AppDatabase.open();
+Future<DeveloperLogService> createProductionDeveloperLogs() async {
   final supportDirectory = await getApplicationSupportDirectory();
   final developerLogs = DeveloperLogService(
     file: File(
       '${supportDirectory.path}${Platform.pathSeparator}developer.log',
     ),
+    maxBytes: 128 * 1024,
   );
   await developerLogs.load();
+  developerLogs.installFlutterErrorHandler();
+  return developerLogs;
+}
+
+Future<AsmrAppDependencies> createProductionDependencies({
+  DeveloperLogService? developerLogs,
+}) async {
+  final logs = developerLogs ?? await createProductionDeveloperLogs();
+  DiskImageCache.instance.developerLogs = logs;
+  PlaybackAudioCache.instance.developerLogs = logs;
+  imageOcrService.developerLogs = logs;
+  MediaDownloadService.globalDeveloperLogs = logs;
+  ExternalFileExportService.globalDeveloperLogs = logs;
+  await logs.record('启动阶段：打开本地数据库');
+  final database = await AppDatabase.open();
+  await logs.record('启动阶段：本地数据库已打开');
   final works = WorkRepository(database: database);
+  final japaneseAsmrCache = JapaneseAsmrCache(database: database);
+  final storageManagement = StorageManagementService(
+    database: database,
+    works: works,
+    japaneseCache: japaneseAsmrCache,
+    imageCache: DiskImageCache.instance,
+    audioCache: PlaybackAudioCache.instance,
+  );
   final settings = AppSettingsController(
     AppSettingsRepository(database: database),
-    developerLogs: developerLogs,
+    developerLogs: logs,
+    onCacheManagementChanged: storageManagement.apply,
+  );
+  await settings.load();
+  unawaited(
+    _maintainLocalStorage(
+      database: database,
+      works: works,
+      japaneseAsmrCache: japaneseAsmrCache,
+      logs: logs,
+      syncRunsPerSource: settings.settings.cacheManagement.syncRunsPerSource,
+    ),
+  );
+  final translationCredentials = TranslationCredentialStore();
+  final translationService = TranslationService(
+    settingsReader: () => settings.settings,
+    credentials: translationCredentials,
+    developerLogs: logs,
   );
   final sessionStore = AccountSessionStore();
-  final httpClient = http.Client();
+  final httpClient = createAppHttpClient();
   final earaBase = EaraRepository.backendBaseUriFromEnvironmentValue(
     const String.fromEnvironment('EARA_API_BASE_URL'),
   );
@@ -526,23 +820,66 @@ Future<AsmrAppDependencies> createProductionDependencies() async {
   );
   final eara = EaraRepository(backendBaseUri: earaBase, client: httpClient);
   final asmrOne = AsmrOneRepository(baseUri: asmrOneBase, client: httpClient);
+  final japaneseAsmr = JapaneseAsmrCatalog(
+    repository: JapaneseAsmrRepository(
+      client: httpClient,
+      verifyChallenge: verifyJapaneseAsmrChallenge,
+    ),
+    cache: japaneseAsmrCache,
+    works: works,
+    developerLogs: logs,
+  );
   final account = AsmrOneAccountController(
     repository: asmrOne,
     sessionStore: sessionStore,
     works: works,
     database: database,
-    developerLogs: developerLogs,
+    autoSyncCatalogTerms: true,
+    developerLogs: logs,
   );
   return AsmrAppDependencies(
     database: database,
     workRepository: works,
     earaRepository: eara,
     asmrOneRepository: asmrOne,
+    japaneseAsmr: japaneseAsmr,
     accountController: account,
     sessionStore: sessionStore,
     settingsController: settings,
-    developerLogs: developerLogs,
+    translationCredentials: translationCredentials,
+    translationService: translationService,
+    storageManagement: storageManagement,
+    developerLogs: logs,
   );
+}
+
+Future<void> _maintainLocalStorage({
+  required AppDatabase database,
+  required WorkRepository works,
+  required JapaneseAsmrCache japaneseAsmrCache,
+  required DeveloperLogService logs,
+  required int syncRunsPerSource,
+}) async {
+  try {
+    final syncRuns = await database.pruneSyncRuns(
+      keepPerSource: syncRunsPerSource,
+    );
+    final jaCacheRows = await japaneseAsmrCache.prune();
+    await works.trimCachedCardCovers();
+    final stats = await database.storageStats();
+    await logs.record(
+      '本地存储维护完成 syncRunsRemoved=$syncRuns '
+      'jaCacheRowsRemoved=$jaCacheRows '
+      'dbBytes=${stats.allocatedBytes} reclaimableBytes=${stats.reclaimableBytes}',
+    );
+  } on Object catch (error, stackTrace) {
+    await logs.record(
+      '本地存储维护失败 errorType=${error.runtimeType}',
+      level: DeveloperLogLevel.warning,
+      error: error,
+      stackTrace: stackTrace,
+    );
+  }
 }
 
 class AsmrAppDependencies {
@@ -551,19 +888,27 @@ class AsmrAppDependencies {
     required this.workRepository,
     required this.earaRepository,
     required this.asmrOneRepository,
+    this.japaneseAsmr,
     required this.accountController,
     required this.sessionStore,
     required this.settingsController,
+    required this.translationCredentials,
+    this.translationService,
     this.audioPlaybackService,
+    this.storageManagement,
     this.developerLogs,
   });
   final AppDatabase database;
   final WorkRepository workRepository;
   final EaraRepository earaRepository;
   final AsmrOneRepository asmrOneRepository;
+  final JapaneseAsmrCatalog? japaneseAsmr;
   final AsmrOneAccountController accountController;
   final AccountSessionStore sessionStore;
   final AppSettingsController settingsController;
+  final TranslationCredentialStore translationCredentials;
+  final TranslationService? translationService;
   final AudioPlaybackService? audioPlaybackService;
+  final StorageManagementService? storageManagement;
   final DeveloperLogService? developerLogs;
 }

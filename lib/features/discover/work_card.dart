@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -5,54 +7,62 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 
+import '../../app/developer_log.dart';
 import '../../domain/card_tag_category.dart';
+import '../../domain/japanese_asmr_entry.dart';
+import '../../domain/price_tag_color_scheme.dart';
+import '../../data/translation_service.dart';
+import '../../domain/translation_provider.dart';
 import '../../data/remote/asmr_one_repository.dart';
 import '../../domain/source_work.dart';
 import '../../domain/work_card_metadata.dart';
 import '../../widgets/cached_cover_image.dart';
 import '../account/asmr_one_account_controller.dart';
+import 'price_tag_palette.dart';
 import '../settings/app_settings_scope.dart';
+import '../settings/translation_service_scope.dart';
 
 /// Cold-recorded cover geometry used by the home masonry feed.
 ///
 /// This remains independent from the placeholder artwork dimensions.
 const double homeFeedCoverAspectRatio = 1.3;
+// Dominant red pixel colour in the site's 32px favicon.
+const japaneseAsmrSourceTint = Color(0xFF740501);
 
-Color priceTagColor(int price, ColorScheme colors) {
-  final value = price.clamp(0, 1900).toDouble() / 1900;
-  const stops = <double>[0, 0.5, 1];
-  const palette = <Color>[
-    Color(0xFF5C81B0),
-    Color(0xFFA6747F),
-    Color(0xFF756C82),
-  ];
-  for (var index = 0; index < stops.length - 1; index++) {
-    if (value <= stops[index + 1]) {
-      final local = (value - stops[index]) / (stops[index + 1] - stops[index]);
-      return Color.lerp(palette[index], palette[index + 1], local)!;
-    }
-  }
-  return palette.last;
-}
+Color priceTagColor(
+  int price,
+  ColorScheme colors, {
+  PriceTagColorScheme scheme = PriceTagColorScheme.fiveAnchors,
+}) => priceTagPaletteFor(price, colors.onSurface, scheme: scheme).background;
 
-Color priceTagTextColor(int price, ColorScheme colors) =>
-    _contrastingTextColor(priceTagColor(price, colors), colors);
-
-Color _contrastingTextColor(Color background, ColorScheme colors) {
-  double contrast(Color foreground) {
-    final foregroundLuminance = foreground.computeLuminance();
-    final backgroundLuminance = background.computeLuminance();
-    final lighter = math.max(foregroundLuminance, backgroundLuminance);
-    final darker = math.min(foregroundLuminance, backgroundLuminance);
-    return (lighter + 0.05) / (darker + 0.05);
-  }
-
-  final candidates = [colors.onSurface, Colors.black, Colors.white];
-  return candidates.reduce(
-    (best, candidate) =>
-        contrast(candidate) > contrast(best) ? candidate : best,
+Color ageTagColor(String value) {
+  final normalized = value.trim().toUpperCase().replaceAll(
+    RegExp(r'[\s_-]'),
+    '',
   );
+  if (normalized.contains('全年龄') || normalized.contains('ALLAGES')) {
+    return const Color(0xFF4CAF50);
+  }
+  if (normalized == 'R15' || normalized == 'R15+') {
+    return const Color(0xFF1976D2);
+  }
+  if (normalized == 'R18G' || normalized == 'R18G+') {
+    return const Color(0xFFE67E22);
+  }
+  if (normalized == 'R18' || normalized == 'R18+') {
+    return const Color(0xFFE67E22);
+  }
+  if (normalized == 'EXTREME') {
+    return const Color(0xFFD32F2F);
+  }
+  return const Color(0xFF1976D2);
 }
+
+Color priceTagTextColor(
+  int price,
+  ColorScheme colors, {
+  PriceTagColorScheme scheme = PriceTagColorScheme.fiveAnchors,
+}) => priceTagPaletteFor(price, colors.onSurface, scheme: scheme).foreground;
 
 Color ratingTagColor(double rating, ColorScheme colors) {
   final eased = _ratingColorT(rating);
@@ -181,8 +191,13 @@ class WorkCard extends StatelessWidget {
     super.key,
     required this.work,
     required this.onTap,
+    this.cardMetadata,
     this.account,
     this.onTagTap,
+    this.onJapaneseTagTap,
+    this.onAgeTap,
+    this.onEditionTap,
+    this.onCoverFileLoaded,
     this.orderedCategories = CardTagCategory.defaults,
     this.categoryColorKeys = const {},
     this.valueColorKeys = const {},
@@ -209,8 +224,13 @@ class WorkCard extends StatelessWidget {
 
   final SourceWork work;
   final VoidCallback? onTap;
+  final WorkCardMetadata? cardMetadata;
   final AsmrOneAccountController? account;
   final ValueChanged<String>? onTagTap;
+  final ValueChanged<String>? onJapaneseTagTap;
+  final ValueChanged<String>? onAgeTap;
+  final ValueChanged<String>? onEditionTap;
+  final ValueChanged<File>? onCoverFileLoaded;
   final List<CardTagCategory> orderedCategories;
   final Map<CardTagCategory, String> categoryColorKeys;
   final Map<String, String> valueColorKeys;
@@ -219,12 +239,25 @@ class WorkCard extends StatelessWidget {
   final bool homeFeedStyle;
   final Set<CardTagCategory> visibleCategories;
 
+  void _recordFailure(String operation, Object error) {
+    final logs = account?.developerLogs;
+    if (logs == null) return;
+    unawaited(
+      logs
+          .record(
+            '$operation 失败 errorType=${error.runtimeType} rj=${work.rj}',
+            level: DeveloperLogLevel.warning,
+          )
+          .catchError((_) {}),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final hasDefaultCloudPlaylist =
         AppSettingsScope.maybeOf(context)?.settings.defaultCloudPlaylistId !=
         null;
-    final metadata = WorkCardMetadata.fromSourceWork(work);
+    final metadata = cardMetadata ?? WorkCardMetadata.fromSourceWork(work);
     final age = metadata.valueFor(CardTagCategory.age)?.toLowerCase();
     final normalizedAge = age?.replaceAll(RegExp(r'[\s_-]'), '');
     final scheme = Theme.of(context).colorScheme;
@@ -246,7 +279,13 @@ class WorkCard extends StatelessWidget {
               visibleCategories.contains(category) ||
               (homeFeedStyle && category == CardTagCategory.duration),
         )
-        .where((category) => metadata.valueFor(category) != null)
+        .where(
+          (category) => category == CardTagCategory.multilingual
+              ? metadata.relatedEditions.any(
+                  (edition) => edition.displayId != null,
+                )
+              : metadata.valueFor(category) != null,
+        )
         .where(
           (category) =>
               !homeFeedStyle || category != CardTagCategory.releaseDate,
@@ -276,16 +315,21 @@ class WorkCard extends StatelessWidget {
               metadata,
               onTap,
               visibleCategories,
-              showCloudAction: account != null && hasDefaultCloudPlaylist,
+              showCloudAction:
+                  account != null &&
+                  hasDefaultCloudPlaylist &&
+                  work.sourceKey != japaneseAsmrSourceKey,
             ),
             _details(
               context,
               metadata,
               categories,
               onTagTap,
+              onJapaneseTagTap,
+              onAgeTap,
+              onEditionTap,
               categoryColorKeys,
               valueColorKeys,
-              onTap,
             ),
           ],
         ),
@@ -306,13 +350,24 @@ class WorkCard extends StatelessWidget {
       children: [
         CachedCoverImage(
           key: ValueKey('cover-${work.sourceKey}-${work.sourceId}'),
-          url: work.coverUrl,
+          url: work.cardCoverUrl,
+          cachedBytes: work.thumbnailBytes,
           sourceKey: work.sourceKey,
           fit: BoxFit.cover,
           decodeWidth: 512,
           fallbackAspectRatio: homeFeedStyle ? homeFeedCoverAspectRatio : 1.3,
+          onFileLoaded: onCoverFileLoaded,
         ),
-        Positioned(top: 7, left: 7, child: _rjBadge(work.rj, onTap)),
+        if (work.rj.isNotEmpty)
+          Positioned(
+            top: 7,
+            left: 7,
+            child: _rjBadge(
+              context,
+              work.rj,
+              useBackdropFilter: !homeFeedStyle,
+            ),
+          ),
         if (showCloudAction)
           Positioned(
             top: 5,
@@ -357,15 +412,27 @@ class WorkCard extends StatelessWidget {
               key: const ValueKey('eara-source-dot'),
             ),
           ),
+        if (work.sourceKey == japaneseAsmrSourceKey)
+          Positioned(
+            left: 1,
+            bottom: 1,
+            child: _sourceDot(
+              context,
+              label: 'Japanese ASMR',
+              color: japaneseAsmrSourceTint,
+              key: const ValueKey('japanese-asmr-source-dot'),
+            ),
+          ),
         if (work.sourceKey == 'asmr-one' &&
             metadata.valueFor(CardTagCategory.subtitle) != null)
           Positioned(
             left: work.sourceKey == 'asmr-one' ? 10 : 3,
-            bottom: 3,
+            bottom: homeFeedStyle ? 0 : 7,
             child: _coverIconBadge(
               key: const ValueKey('work-card-subtitle-cc'),
               icon: Icons.closed_caption,
               label: '有字幕',
+              useBackdropFilter: !homeFeedStyle,
             ),
           ),
         if ((homeFeedStyle ||
@@ -376,10 +443,11 @@ class WorkCard extends StatelessWidget {
             bottom:
                 homeFeedStyle &&
                     metadata.valueFor(CardTagCategory.releaseDate) != null
-                ? 29
+                ? 21
                 : 7,
             child: _coverDurationBadge(
               metadata.valueFor(CardTagCategory.duration)!,
+              useBackdropFilter: !homeFeedStyle,
             ),
           ),
       ],
@@ -444,6 +512,7 @@ class WorkCard extends StatelessWidget {
         SnackBar(content: Text(wasMember ? '已从默认云端歌单移除' : '已加入默认云端歌单')),
       );
     } catch (error) {
+      _recordFailure('默认云端歌单切换', error);
       if (!context.mounted) return;
       final message = error is StateError
           ? error.message
@@ -457,9 +526,11 @@ class WorkCard extends StatelessWidget {
     WorkCardMetadata metadata,
     List<CardTagCategory> categories,
     ValueChanged<String>? onTagTap,
+    ValueChanged<String>? onJapaneseTagTap,
+    ValueChanged<String>? onAgeTap,
+    ValueChanged<String>? onEditionTap,
     Map<CardTagCategory, String> categoryColorKeys,
     Map<String, String> valueColorKeys,
-    VoidCallback? onOpen,
   ) => Padding(
     padding: EdgeInsets.fromLTRB(
       homeFeedStyle ? 6 : 8,
@@ -471,8 +542,17 @@ class WorkCard extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          work.title,
+        _TranslatedCardTitle(
+          title: work.title,
+          isJapanese:
+              containsJapaneseText(work.title) ||
+              metadata.currentLanguageLabel == '日语',
+          service: TranslationServiceScope.maybeOf(context),
+          autoTranslate:
+              AppSettingsScope.maybeOf(context)
+                  ?.settings
+                  .autoTranslateCardTitles ??
+              false,
           maxLines: expandContent ? null : 5,
           overflow: expandContent
               ? TextOverflow.visible
@@ -494,25 +574,16 @@ class WorkCard extends StatelessWidget {
                     _MetadataChip(
                       category: category,
                       value: tag,
-                      onTap: onTagTap,
+                      onTap: work.sourceKey == japaneseAsmrSourceKey
+                          ? onJapaneseTagTap ?? onTagTap
+                          : onTagTap,
                       colorKey:
                           valueColorKeys[tag] ?? categoryColorKeys[category],
                     )
                 else if (category == CardTagCategory.multilingual)
                   _LanguageEditionChips(
                     metadata: metadata,
-                    rj: work.rj,
-                    onOpen: onOpen,
-                    allowWrap: homeFeedStyle,
-                    fallbackChip: _MetadataChip(
-                      category: category,
-                      value: metadata.valueFor(category)!,
-                      onTap: onTagTap,
-                      colorKey:
-                          valueColorKeys[metadata.valueFor(category)!] ??
-                          categoryColorKeys[category],
-                      allowWrap: homeFeedStyle,
-                    ),
+                    onEditionTap: onEditionTap,
                   )
                 else if (category == CardTagCategory.duration)
                   const SizedBox.shrink()
@@ -533,19 +604,11 @@ class WorkCard extends StatelessWidget {
                     colorKey:
                         valueColorKeys[metadata.valueFor(category)!] ??
                         categoryColorKeys[category],
-                    backgroundOverride:
-                        valueColorKeys[metadata.valueFor(category)!] == null &&
-                            categoryColorKeys[category] == null
-                        ? priceTagColor(
-                            int.tryParse(
-                                  metadata
-                                      .valueFor(category)!
-                                      .replaceAll(RegExp(r'[^0-9]'), ''),
-                                ) ??
-                                0,
-                            Theme.of(context).colorScheme,
-                          )
-                        : null,
+                    priceTagColorScheme:
+                        AppSettingsScope.maybeOf(context)
+                            ?.settings
+                            .priceTagColorScheme ??
+                        PriceTagColorScheme.fiveAnchors,
                     allowWrap: homeFeedStyle,
                   )
                 else if (category == CardTagCategory.averageRating)
@@ -560,7 +623,9 @@ class WorkCard extends StatelessWidget {
                   _MetadataChip(
                     category: category,
                     value: metadata.valueFor(category)!,
-                    onTap: onTagTap,
+                    onTap: category == CardTagCategory.age
+                        ? onAgeTap ?? onTagTap
+                        : onTagTap,
                     colorKey: categoryColorKeys[category],
                     allowWrap: homeFeedStyle,
                   ),
@@ -583,32 +648,17 @@ class WorkCard extends StatelessWidget {
       Positioned(
         left: onHomeFeed ? null : 7,
         right: onHomeFeed ? 7 : null,
-        bottom: 7,
-        child: _coverBadge(date),
+        bottom: onHomeFeed ? 0 : 7,
+        child: _coverBadge(date, useBackdropFilter: !onHomeFeed),
       ),
     ];
   }
 
-  Widget _coverBadge(String text) => _glassBadge(
-    child: Text(
-      text,
-      style: const TextStyle(
-        color: Colors.white,
-        fontSize: 10,
-        fontWeight: FontWeight.w600,
-      ),
-    ),
-  );
-
-  Widget _coverDurationBadge(String text) => _glassBadge(
-    key: const ValueKey('work-card-duration-overlay'),
-    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        const Icon(Icons.schedule, size: 12, color: Colors.white),
-        const SizedBox(width: 2),
-        Text(
+  Widget _coverBadge(String text, {required bool useBackdropFilter}) =>
+      _glassBadge(
+        minHeight: 22,
+        useBackdropFilter: useBackdropFilter,
+        child: Text(
           text,
           style: const TextStyle(
             color: Colors.white,
@@ -616,18 +666,42 @@ class WorkCard extends StatelessWidget {
             fontWeight: FontWeight.w600,
           ),
         ),
-      ],
-    ),
-  );
+      );
+
+  Widget _coverDurationBadge(String text, {required bool useBackdropFilter}) =>
+      _glassBadge(
+        key: const ValueKey('work-card-duration-overlay'),
+        minHeight: 22,
+        useBackdropFilter: useBackdropFilter,
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.schedule, size: 12, color: Colors.white),
+            const SizedBox(width: 2),
+            Text(
+              text,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 10,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      );
 
   Widget _coverIconBadge({
     required Key key,
     required IconData icon,
     required String label,
+    required bool useBackdropFilter,
   }) => Semantics(
     label: label,
     child: _glassBadge(
       key: key,
+      minHeight: 22,
+      useBackdropFilter: useBackdropFilter,
       padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
       child: Icon(icon, color: Colors.white, size: 13),
     ),
@@ -636,54 +710,226 @@ class WorkCard extends StatelessWidget {
   Widget _glassBadge({
     Key? key,
     required Widget child,
+    bool useBackdropFilter = true,
+    double? minHeight,
     EdgeInsetsGeometry padding = const EdgeInsets.symmetric(
       horizontal: 6,
       vertical: 3,
     ),
-  }) => ClipRRect(
-    key: key,
-    borderRadius: BorderRadius.circular(6),
-    child: BackdropFilter(
-      filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: 0.48),
-          borderRadius: BorderRadius.circular(6),
-          border: Border.all(color: Colors.white.withValues(alpha: 0.24)),
-        ),
+  }) {
+    final decoration = DecoratedBox(
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.48),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.24)),
+      ),
+      child: ConstrainedBox(
+        constraints: minHeight == null
+            ? const BoxConstraints()
+            : BoxConstraints(minHeight: minHeight),
         child: Padding(padding: padding, child: child),
+      ),
+    );
+    return ClipRRect(
+      key: key,
+      borderRadius: BorderRadius.circular(6),
+      child: useBackdropFilter
+          ? BackdropFilter(
+              filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+              child: decoration,
+            )
+          : decoration,
+    );
+  }
+
+  Widget _rjBadge(
+    BuildContext context,
+    String rj, {
+    required bool useBackdropFilter,
+  }) => Semantics(
+    button: true,
+    label: '复制 $rj',
+    child: ClipRRect(
+      borderRadius: BorderRadius.circular(6),
+      child: useBackdropFilter
+          ? BackdropFilter(
+              filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+              child: _rjBadgeMaterial(context, rj),
+            )
+          : _rjBadgeMaterial(context, rj),
+    ),
+  );
+
+  Widget _rjBadgeMaterial(BuildContext context, String rj) => Material(
+    color: Colors.black.withValues(alpha: 0.48),
+    borderRadius: BorderRadius.circular(6),
+    clipBehavior: Clip.antiAlias,
+    child: InkWell(
+      key: const ValueKey('work-card-rj'),
+      onTap: () => _copyRj(context, rj),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+        child: Text(
+          rj,
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 10,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
       ),
     ),
   );
 
-  Widget _rjBadge(String rj, VoidCallback? onTap) => Semantics(
-    button: true,
-    label: '打开 $rj',
-    child: ClipRRect(
-      borderRadius: BorderRadius.circular(6),
-      child: BackdropFilter(
-        filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-        child: Material(
-          color: Colors.black.withValues(alpha: 0.48),
-          borderRadius: BorderRadius.circular(6),
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            key: const ValueKey('work-card-rj'),
-            onTap: onTap,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-              child: Text(
-                rj,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 10,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
+  Future<void> _copyRj(BuildContext context, String rj) async {
+    await Clipboard.setData(ClipboardData(text: rj));
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text('已复制 $rj')));
+  }
+}
+
+class _TranslatedCardTitle extends StatefulWidget {
+  const _TranslatedCardTitle({
+    required this.title,
+    required this.isJapanese,
+    required this.service,
+    required this.autoTranslate,
+    required this.maxLines,
+    required this.overflow,
+    required this.style,
+  });
+
+  final String title;
+  final bool isJapanese;
+  final TranslationService? service;
+  final bool autoTranslate;
+  final int? maxLines;
+  final TextOverflow overflow;
+  final TextStyle? style;
+
+  @override
+  State<_TranslatedCardTitle> createState() => _TranslatedCardTitleState();
+}
+
+class _TranslatedCardTitleState extends State<_TranslatedCardTitle> {
+  String? _translatedTitle;
+  bool _loading = false;
+  bool? _manualShowTranslation;
+  int _requestGeneration = 0;
+
+  bool get _canTranslate => widget.service != null && widget.isJapanese;
+
+  bool get _showingTranslation =>
+      _translatedTitle != null &&
+      (_manualShowTranslation ?? widget.autoTranslate);
+
+  @override
+  void initState() {
+    super.initState();
+    if (_canTranslate && widget.autoTranslate) {
+      unawaited(_loadTranslation());
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _TranslatedCardTitle oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final titleOrServiceChanged =
+        oldWidget.title != widget.title ||
+        oldWidget.isJapanese != widget.isJapanese ||
+        oldWidget.service != widget.service;
+    if (titleOrServiceChanged) {
+      _requestGeneration++;
+      _translatedTitle = null;
+      _loading = false;
+      _manualShowTranslation = null;
+    } else if (!oldWidget.autoTranslate && widget.autoTranslate) {
+      _manualShowTranslation = null;
+    }
+    if (_canTranslate &&
+        widget.autoTranslate &&
+        (titleOrServiceChanged || !oldWidget.autoTranslate)) {
+      unawaited(_loadTranslation());
+    }
+  }
+
+  Future<void> _loadTranslation() async {
+    final service = widget.service;
+    if (!_canTranslate || service == null || _loading) return;
+    final generation = _requestGeneration;
+    setState(() => _loading = true);
+    try {
+      final translated = await service.translate(
+        widget.title,
+        sourceLanguage: 'ja',
+      );
+      if (!mounted || generation != _requestGeneration) return;
+      setState(() => _translatedTitle = translated);
+    } catch (error) {
+      if (!mounted || generation != _requestGeneration) return;
+      final message = error is TranslationProviderException
+          ? error.message
+          : '标题翻译失败，请稍后重试';
+      ScaffoldMessenger.maybeOf(context)
+          ?.showSnackBar(SnackBar(content: Text(message)));
+    } finally {
+      if (mounted && generation == _requestGeneration) {
+        setState(() => _loading = false);
+      }
+    }
+  }
+
+  Future<void> _showTitleMenu() async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      useRootNavigator: true,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: Wrap(
+          children: [
+            ListTile(
+              leading: const Icon(Icons.copy),
+              title: const Text('复制标题'),
+              onTap: () => Navigator.pop(context, 'copy'),
             ),
-          ),
+            ListTile(
+              leading: Icon(
+                _showingTranslation ? Icons.translate : Icons.g_translate,
+              ),
+              title: Text(_showingTranslation ? '显示原文' : '翻译标题'),
+              onTap: () => Navigator.pop(context, 'toggle-translation'),
+            ),
+          ],
         ),
       ),
+    );
+    if (!mounted) return;
+    if (action == 'copy') {
+      await Clipboard.setData(ClipboardData(text: widget.title));
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(context)
+            ?.showSnackBar(const SnackBar(content: Text('已复制标题')));
+      }
+    } else if (action == 'toggle-translation') {
+      if (_showingTranslation) {
+        setState(() => _manualShowTranslation = false);
+      } else {
+        setState(() => _manualShowTranslation = true);
+        if (_translatedTitle == null) unawaited(_loadTranslation());
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => GestureDetector(
+    key: const ValueKey('work-card-title'),
+    onLongPress: _canTranslate ? _showTitleMenu : null,
+    child: Text(
+      _showingTranslation ? _translatedTitle! : widget.title,
+      maxLines: widget.maxLines,
+      overflow: widget.overflow,
+      style: widget.style,
     ),
   );
 }
@@ -691,17 +937,11 @@ class WorkCard extends StatelessWidget {
 class _LanguageEditionChips extends StatefulWidget {
   const _LanguageEditionChips({
     required this.metadata,
-    required this.rj,
-    required this.onOpen,
-    required this.allowWrap,
-    required this.fallbackChip,
+    required this.onEditionTap,
   });
 
   final WorkCardMetadata metadata;
-  final String rj;
-  final VoidCallback? onOpen;
-  final bool allowWrap;
-  final Widget fallbackChip;
+  final ValueChanged<String>? onEditionTap;
 
   @override
   State<_LanguageEditionChips> createState() => _LanguageEditionChipsState();
@@ -712,104 +952,140 @@ class _LanguageEditionChipsState extends State<_LanguageEditionChips> {
 
   @override
   Widget build(BuildContext context) {
-    final editions = widget.metadata.languages;
-    final labels = widget.metadata.compactLanguageLabels;
-    if (labels.isEmpty) return widget.fallbackChip;
+    final editions = widget.metadata.relatedEditions
+        .where((edition) => edition.displayId != null)
+        .toList(growable: false);
+    if (editions.isEmpty) return const SizedBox.shrink();
     final colors = Theme.of(context).colorScheme;
-    final titles = editions
-        .where((edition) => edition.title != null && edition.title!.isNotEmpty)
-        .toList();
+    final compactLabel = editions
+        .map((edition) => edition.compactLabel)
+        .whereType<String>()
+        .join();
+    if (compactLabel.isEmpty) return const SizedBox.shrink();
 
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         ActionChip(
           key: const ValueKey('language-expander'),
+          onPressed: () => setState(() => _expanded = !_expanded),
           visualDensity: VisualDensity.compact,
           materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          backgroundColor: colors.primaryContainer.withValues(alpha: 0.82),
-          side: BorderSide.none,
-          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 0),
+          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 0),
           labelPadding: EdgeInsets.zero,
+          backgroundColor: colors.surfaceContainerHighest.withValues(
+            alpha: 0.72,
+          ),
+          side: BorderSide(color: colors.outlineVariant.withValues(alpha: 0.5)),
           shape: const StadiumBorder(),
           label: Text(
-            labels.join(),
+            compactLabel,
             style: Theme.of(context).textTheme.labelMedium?.copyWith(
-              fontSize: 11,
+              color: colors.onSurface,
+              fontWeight: FontWeight.w600,
               height: 1.05,
-              fontWeight: FontWeight.w500,
             ),
           ),
-          onPressed: () => setState(() => _expanded = !_expanded),
         ),
         AnimatedSize(
-          duration: const Duration(milliseconds: 180),
-          alignment: Alignment.topCenter,
+          duration: const Duration(milliseconds: 160),
+          curve: Curves.easeOutCubic,
+          alignment: Alignment.topLeft,
           child: !_expanded
               ? const SizedBox.shrink()
-              : Container(
-                  key: const ValueKey('language-edition-details'),
-                  width: double.infinity,
-                  margin: const EdgeInsets.only(top: 3),
-                  padding: const EdgeInsets.fromLTRB(8, 5, 4, 2),
-                  decoration: BoxDecoration(
-                    color: colors.surfaceContainerHighest.withValues(
-                      alpha: 0.62,
-                    ),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (final edition in titles)
-                        Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 2),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              SizedBox(
-                                width: 26,
-                                child: Text(
-                                  edition.label,
-                                  style: Theme.of(context).textTheme.labelMedium
-                                      ?.copyWith(
-                                        color: colors.primary,
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                ),
-                              ),
-                              Expanded(
-                                child: Text(
-                                  edition.title!,
-                                  maxLines: widget.allowWrap ? null : 4,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: Theme.of(context).textTheme.bodySmall,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      Align(
-                        alignment: Alignment.centerLeft,
-                        child: TextButton.icon(
-                          key: const ValueKey('work-card-expanded-rj'),
-                          onPressed: widget.onOpen,
-                          icon: const Icon(Icons.open_in_new, size: 16),
-                          label: Text(widget.rj),
-                          style: TextButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.symmetric(horizontal: 4),
-                          ),
-                        ),
+              : Padding(
+                  padding: const EdgeInsets.only(top: 3),
+                  child: DecoratedBox(
+                    key: const ValueKey('language-edition-details'),
+                    decoration: BoxDecoration(
+                      color: colors.surfaceContainerLow.withValues(alpha: 0.72),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: colors.outlineVariant.withValues(alpha: 0.45),
                       ),
-                    ],
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          for (final edition in editions)
+                            if (edition.displayId case final id?)
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  SizedBox(
+                                    width: 56,
+                                    child: Text(
+                                      edition.label,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelSmall,
+                                    ),
+                                  ),
+                                  TextButton(
+                                    key: ValueKey(
+                                      'work-card-edition-'
+                                      '${edition.isSearchable ? 'search' : 'copy'}-$id',
+                                    ),
+                                    onPressed: edition.isSearchable
+                                        ? (widget.onEditionTap == null
+                                              ? null
+                                              : () => widget.onEditionTap!(id))
+                                        : () => _copyEditionRj(context, id),
+                                    style: TextButton.styleFrom(
+                                      foregroundColor: edition.isSearchable
+                                          ? const Color(0xFF2196F3)
+                                          : colors.onSurfaceVariant,
+                                      disabledForegroundColor:
+                                          edition.isSearchable
+                                          ? const Color(0xFF2196F3)
+                                          : colors.onSurfaceVariant,
+                                      visualDensity: VisualDensity.compact,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 3,
+                                        vertical: 1,
+                                      ),
+                                      minimumSize: Size.zero,
+                                      tapTargetSize:
+                                          MaterialTapTargetSize.shrinkWrap,
+                                    ),
+                                    child: Text(
+                                      id,
+                                      maxLines: 1,
+                                      softWrap: false,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelSmall
+                                          ?.copyWith(
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
         ),
       ],
     );
+  }
+
+  Future<void> _copyEditionRj(BuildContext context, String rj) async {
+    await Clipboard.setData(ClipboardData(text: rj));
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text('已复制 $rj')));
   }
 }
 
@@ -820,7 +1096,7 @@ class _MetadataChip extends StatelessWidget {
     required this.onTap,
     required this.colorKey,
     this.allowWrap = false,
-    this.backgroundOverride,
+    this.priceTagColorScheme = PriceTagColorScheme.fiveAnchors,
   });
 
   final CardTagCategory category;
@@ -828,14 +1104,24 @@ class _MetadataChip extends StatelessWidget {
   final ValueChanged<String>? onTap;
   final String? colorKey;
   final bool allowWrap;
-  final Color? backgroundOverride;
+  final PriceTagColorScheme priceTagColorScheme;
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final role = colorKey ?? _defaultColorKey(category);
+    final isAgeOutline = category == CardTagCategory.age;
+    final isPrice = category == CardTagCategory.price;
+    final hasExplicitValueColor = isPrice && colorKey != null;
+    final pricePalette = isPrice && colorKey == null
+        ? priceTagPaletteFor(
+            int.tryParse(value.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0,
+            colors.onSurface,
+            scheme: priceTagColorScheme,
+          )
+        : null;
     final backgroundColor =
-        backgroundOverride ??
+        pricePalette?.background ??
         switch (role) {
           'primary' => colors.primaryContainer,
           'secondary' => colors.secondaryContainer,
@@ -848,9 +1134,10 @@ class _MetadataChip extends StatelessWidget {
       MediaQuery.sizeOf(context).width * 0.24,
     );
     final maxLabelWidth = math.max(0.0, maxChipWidth - 14.0);
-    final foregroundColor = backgroundOverride == null
-        ? _roleForeground(role, category, colors)
-        : _contrastingTextColor(backgroundColor, colors);
+    final ageColor = ageTagColor(value);
+    final foregroundColor = isAgeOutline
+        ? ageColor
+        : pricePalette?.foreground ?? _roleForeground(role, category, colors);
     final label = ConstrainedBox(
       constraints: BoxConstraints(maxWidth: maxLabelWidth),
       child: Text(
@@ -865,16 +1152,27 @@ class _MetadataChip extends StatelessWidget {
         ),
       ),
     );
-    final chipColor = backgroundOverride == null
+    final chipColor = isAgeOutline
+        ? Colors.transparent
+        : pricePalette == null
         ? backgroundColor.withValues(alpha: 0.82)
-        : backgroundColor;
+        : backgroundColor.withValues(alpha: 0.84);
+    final chipSide = isAgeOutline
+        ? BorderSide(color: ageColor)
+        : pricePalette != null
+        ? BorderSide(color: priceTagBorderColor(backgroundColor))
+        : isPrice
+        ? BorderSide(color: _roleColor(role, colors))
+        : hasExplicitValueColor
+        ? BorderSide(color: _roleColor(role, colors))
+        : BorderSide.none;
     const chipPadding = EdgeInsets.symmetric(horizontal: 5, vertical: 0);
     final chip = onTap == null
         ? Chip(
             visualDensity: VisualDensity.compact,
             materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
             backgroundColor: chipColor,
-            side: BorderSide.none,
+            side: chipSide,
             padding: chipPadding,
             labelPadding: EdgeInsets.zero,
             shape: const StadiumBorder(),
@@ -884,7 +1182,7 @@ class _MetadataChip extends StatelessWidget {
             visualDensity: VisualDensity.compact,
             materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
             backgroundColor: chipColor,
-            side: BorderSide.none,
+            side: chipSide,
             padding: chipPadding,
             labelPadding: EdgeInsets.zero,
             shape: const StadiumBorder(),

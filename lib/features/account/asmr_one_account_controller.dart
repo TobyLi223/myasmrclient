@@ -8,6 +8,7 @@ import '../../data/local/account_session_store.dart';
 import '../../data/local/app_database.dart';
 import '../../data/local/work_repository.dart';
 import '../../data/remote/asmr_one_repository.dart';
+import '../../domain/catalog_term.dart';
 import '../../domain/rj_number.dart';
 import '../../domain/saved_work_options.dart';
 import '../../domain/source_work.dart';
@@ -34,6 +35,7 @@ class AsmrOneAccountController extends ChangeNotifier {
     required this.sessionStore,
     required this.works,
     required this.database,
+    this.autoSyncCatalogTerms = false,
     this.developerLogs,
   });
 
@@ -41,6 +43,7 @@ class AsmrOneAccountController extends ChangeNotifier {
   final AccountTokenStore sessionStore;
   final WorkRepository works;
   final AppDatabase database;
+  final bool autoSyncCatalogTerms;
   final DeveloperLogService? developerLogs;
   String? token;
   String? userName;
@@ -58,6 +61,7 @@ class AsmrOneAccountController extends ChangeNotifier {
   final Set<String> _officialFavouriteRjs = {};
   Future<void> Function()? onCloudFavoritesChanged;
   bool isSyncingOtherFavorites = false;
+  Future<void>? _catalogTermSync;
 
   bool get isLoggedIn => token != null && token!.isNotEmpty;
   bool get isOfficialFavouritesSelected =>
@@ -92,14 +96,12 @@ class AsmrOneAccountController extends ChangeNotifier {
       error = null;
     } catch (_) {
       error = '读取本地账户信息失败，请检查应用的安全存储权限';
-      _log(
-        '账户会话读取失败',
-        level: DeveloperLogLevel.warning,
-      );
+      _log('账户会话读取失败', level: DeveloperLogLevel.warning);
     } finally {
       _log('账户会话读取完成 stored=${stored != null && stored.isNotEmpty}');
       isLoading = false;
       notifyListeners();
+      if (autoSyncCatalogTerms) unawaited(syncCatalogTerms());
     }
   }
 
@@ -149,6 +151,7 @@ class AsmrOneAccountController extends ChangeNotifier {
       await loadCloudPlaylists();
       await syncPendingEaraFavorites();
       await syncPersonalReviews();
+      if (autoSyncCatalogTerms) unawaited(syncCatalogTerms());
       _log('账户登录成功');
     } catch (exception) {
       _log(
@@ -282,7 +285,11 @@ class AsmrOneAccountController extends ChangeNotifier {
     }
     selectedCloudPlaylistId = playlistId;
     _log(
-      '云端歌单切换 target=${playlistId == officialFavouritesFolderId ? 'official-favourites' : playlistId == null ? 'none' : 'playlist'}',
+      '云端歌单切换 target=${playlistId == officialFavouritesFolderId
+          ? 'official-favourites'
+          : playlistId == null
+          ? 'none'
+          : 'playlist'}',
     );
     cloudPlaylistWorks = const [];
     cloudPlaylistError = null;
@@ -643,9 +650,7 @@ class AsmrOneAccountController extends ChangeNotifier {
     } else {
       notifyListeners();
     }
-    _log(
-      '云端歌单成员更新 source=asmr-one isMember=$isMember',
-    );
+    _log('云端歌单成员更新 source=asmr-one isMember=$isMember');
   }
 
   Future<bool> setAsmrOneFavorite(String rj, bool isFavorite) async {
@@ -823,6 +828,79 @@ class AsmrOneAccountController extends ChangeNotifier {
         level: DeveloperLogLevel.warning,
       );
       // Review import is best-effort and must not invalidate login.
+    }
+  }
+
+  Future<void> syncCatalogTerms({bool force = false}) {
+    final running = _catalogTermSync;
+    if (running != null) return running;
+    final sync = _syncCatalogTerms(force: force);
+    _catalogTermSync = sync;
+    return sync.whenComplete(() {
+      if (identical(_catalogTermSync, sync)) _catalogTermSync = null;
+    });
+  }
+
+  Future<void> _syncCatalogTerms({required bool force}) async {
+    try {
+      if (!force) {
+        final needsRefresh = await works.catalogTermsNeedRefresh(
+          sourceKey: 'asmr-one',
+        );
+        if (!needsRefresh) {
+          _log('标签目录同步跳过 reason=fresh');
+          return;
+        }
+      }
+      _log('标签目录同步开始');
+      var accessToken = token;
+      var authMode = 'account';
+      if (accessToken == null || accessToken.isEmpty) {
+        accessToken = (await repository.login('guest', 'guest')).token;
+        authMode = 'guest';
+      }
+
+      Future<Map<CatalogTermKind, List<CatalogTermRecord>>> fetchAll(
+        String token,
+      ) async {
+        final lists = await Future.wait(
+          CatalogTermKind.values.map(
+            (kind) => repository.listCatalogTerms(token, kind),
+          ),
+        );
+        return {
+          for (var index = 0; index < CatalogTermKind.values.length; index++)
+            CatalogTermKind.values[index]: lists[index],
+        };
+      }
+
+      late Map<CatalogTermKind, List<CatalogTermRecord>> termsByKind;
+      try {
+        termsByKind = await fetchAll(accessToken);
+      } on AsmrOneHttpException catch (exception) {
+        if ((exception.statusCode != 401 && exception.statusCode != 403) ||
+            authMode == 'guest') {
+          rethrow;
+        }
+        _log('标签目录账户令牌失效，改用访客读取', level: DeveloperLogLevel.warning);
+        accessToken = (await repository.login('guest', 'guest')).token;
+        authMode = 'guest';
+        termsByKind = await fetchAll(accessToken);
+      }
+      await works.upsertCatalogTermCatalog(
+        sourceKey: 'asmr-one',
+        termsByKind: termsByKind,
+      );
+      final total = termsByKind.values.fold<int>(
+        0,
+        (count, terms) => count + terms.length,
+      );
+      _log('标签目录同步完成 mode=$authMode entries=$total');
+    } catch (exception) {
+      _log(
+        '标签目录同步失败 errorType=${exception.runtimeType}',
+        level: DeveloperLogLevel.warning,
+      );
     }
   }
 

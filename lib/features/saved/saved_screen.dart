@@ -1,6 +1,10 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
+import '../../app/developer_log.dart';
 import '../../app/route_names.dart';
+import '../../app/detail_navigation_gate.dart';
 import '../../domain/card_tag_category.dart';
 import '../../domain/saved_work_options.dart';
 import '../../domain/source_work.dart';
@@ -9,6 +13,7 @@ import '../../domain/work.dart';
 import '../../domain/global_keyword_filter.dart';
 import '../../domain/work_card_metadata.dart';
 import '../../data/remote/asmr_one_repository.dart';
+import '../../data/remote/eara_repository.dart';
 import '../account/asmr_one_account_controller.dart';
 import '../discover/work_card.dart';
 import '../library/library_controller.dart';
@@ -26,8 +31,10 @@ class SavedScreen extends StatelessWidget {
     this.playback,
     this.mediaHeaders,
     this.settings,
+    this.developerLogs,
     this.onTagTap,
     this.onLoadSourceTracks,
+    this.earaRepository,
   });
 
   final LibraryController? controller;
@@ -35,8 +42,27 @@ class SavedScreen extends StatelessWidget {
   final PlaybackController? playback;
   final MediaHeadersLoader? mediaHeaders;
   final AppSettingsController? settings;
+  final DeveloperLogService? developerLogs;
   final ValueChanged<String>? onTagTap;
   final Future<SourceWork> Function(SourceWork source)? onLoadSourceTracks;
+  final EaraRepository? earaRepository;
+
+  void _recordFailure(
+    AsmrOneAccountController? account,
+    String operation,
+    Object error,
+  ) {
+    final logs = developerLogs ?? account?.developerLogs;
+    if (logs == null) return;
+    unawaited(
+      logs
+          .record(
+            '$operation 失败 errorType=${error.runtimeType}',
+            level: DeveloperLogLevel.warning,
+          )
+          .catchError((_) {}),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -45,9 +71,9 @@ class SavedScreen extends StatelessWidget {
     return AnimatedBuilder(
       animation: Listenable.merge([
         c,
-        if (account != null) account!,
-        if (settings != null) settings!,
-        if (playback != null) playback!,
+        if (account != null) account,
+        if (settings != null) settings,
+        if (playback != null) playback,
       ]),
       builder: (context, _) {
         final categories =
@@ -666,13 +692,23 @@ class SavedScreen extends StatelessWidget {
                                                 const {},
                                             colorCardsByAge: colorCardsByAge,
                                             onTagTap: onTagTap,
-                                            onTap: () => Navigator.of(context).push(
-                                              MaterialPageRoute<void>(
-                                                settings: const RouteSettings(
-                                                  name: workDetailRouteName,
-                                                ),
-                                                builder: (_) =>
-                                                    WorkDetailScreen(
+                                            onEditionTap: onTagTap,
+                                            onTap: () async {
+                                              final navigationKey =
+                                                  'saved:${work.rj}';
+                                              if (!DetailNavigationGate.shared
+                                                  .tryEnter(navigationKey)) {
+                                                return;
+                                              }
+                                              try {
+                                                await Navigator.of(
+                                                  context,
+                                                ).push(
+                                                  MaterialPageRoute<void>(
+                                                    settings: const RouteSettings(
+                                                      name: workDetailRouteName,
+                                                    ),
+                                                    builder: (_) => WorkDetailScreen(
                                                       work: work,
                                                       repository: c.works,
                                                       onChanged: c.load,
@@ -681,9 +717,20 @@ class SavedScreen extends StatelessWidget {
                                                           sourceWork.sourceKey,
                                                       onLoadSourceTracks:
                                                           onLoadSourceTracks,
+                                                      onLoadSimilarWorks:
+                                                          earaRepository == null
+                                                          ? null
+                                                          : (work) async =>
+                                                                (await earaRepository!
+                                                                        .recommendationsForWork(
+                                                                          work,
+                                                                        ))
+                                                                    .items,
                                                       mediaHeaders:
                                                           mediaHeaders,
                                                       account: account,
+                                                      developerLogs:
+                                                          developerLogs,
                                                       favoriteSourceKey:
                                                           _savedFavoriteSource(
                                                             work,
@@ -691,8 +738,13 @@ class SavedScreen extends StatelessWidget {
                                                                 .sourceKey,
                                                           ),
                                                     ),
-                                              ),
-                                            ),
+                                                  ),
+                                                );
+                                              } finally {
+                                                DetailNavigationGate.shared
+                                                    .leave(navigationKey);
+                                              }
+                                            },
                                           ),
                                           Align(
                                             child: Row(
@@ -1064,6 +1116,7 @@ class SavedScreen extends StatelessWidget {
             .showSnackBar(const SnackBar(content: Text('评价已保存在本地，云端暂未同步')));
       }
     } catch (error) {
+      _recordFailure(account, '保存个人评价', error);
       if (!context.mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('保存个人评价失败：$error')));
@@ -1197,7 +1250,14 @@ class SavedScreen extends StatelessWidget {
                                 settings?.settings.cardValueColors ?? const {},
                             colorCardsByAge: colorCardsByAge,
                             onTagTap: onTagTap,
+                            onEditionTap: onTagTap,
                             onTap: () async {
+                              final navigationKey = 'saved:${work.rj}';
+                              if (!DetailNavigationGate.shared.tryEnter(
+                                navigationKey,
+                              )) {
+                                return;
+                              }
                               try {
                                 final detailWork = await account
                                     .loadCloudWorkDetails(work);
@@ -1214,16 +1274,30 @@ class SavedScreen extends StatelessWidget {
                                       playback: playback,
                                       initialSourceKey: 'asmr-one',
                                       onLoadSourceTracks: onLoadSourceTracks,
+                                      onLoadSimilarWorks: earaRepository == null
+                                          ? null
+                                          : (work) async =>
+                                                (await earaRepository!
+                                                        .recommendationsForWork(
+                                                          work,
+                                                        ))
+                                                    .items,
                                       mediaHeaders: mediaHeaders,
                                       account: account,
                                       favoriteSourceKey: 'asmr-one',
+                                      developerLogs: developerLogs,
                                     ),
                                   ),
                                 );
                               } catch (error) {
+                                _recordFailure(account, '加载云端作品详情', error);
                                 if (!context.mounted) return;
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   SnackBar(content: Text('加载作品详情失败：$error')),
+                                );
+                              } finally {
+                                DetailNavigationGate.shared.leave(
+                                  navigationKey,
                                 );
                               }
                             },
@@ -1266,6 +1340,11 @@ class SavedScreen extends StatelessWidget {
                                                   );
                                             }
                                           } catch (error) {
+                                            _recordFailure(
+                                              account,
+                                              '移出云端收藏',
+                                              error,
+                                            );
                                             if (!context.mounted) return;
                                             ScaffoldMessenger.of(context)
                                                 .showSnackBar(
@@ -1295,6 +1374,7 @@ class SavedScreen extends StatelessWidget {
                                       );
                                       await library.load();
                                     } catch (error) {
+                                      _recordFailure(account, '本地收藏操作', error);
                                       if (!context.mounted) return;
                                       ScaffoldMessenger.of(context)
                                           .showSnackBar(
@@ -1411,6 +1491,7 @@ class SavedScreen extends StatelessWidget {
       await account.refreshSelectedCloudPlaylist();
       await controller?.load();
     } catch (error) {
+      _recordFailure(account, '更新云端歌单关系', error);
       if (!context.mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('更新云端歌单失败：$error')));
@@ -1444,6 +1525,7 @@ class SavedScreen extends StatelessWidget {
         SnackBar(content: Text(playlist == null ? '云端歌单已创建' : '云端歌单已更新')),
       );
     } catch (error) {
+      _recordFailure(account, playlist == null ? '创建云端歌单' : '编辑云端歌单', error);
       if (!context.mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('保存云端歌单失败：$error')));
@@ -1558,6 +1640,7 @@ class SavedScreen extends StatelessWidget {
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text('云端歌单已删除')));
     } catch (error) {
+      _recordFailure(account, '删除云端歌单', error);
       if (!context.mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('删除云端歌单失败：$error')));
@@ -1584,6 +1667,7 @@ class SavedScreen extends StatelessWidget {
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('云端同步完成：${details.join('，')}')));
     } catch (error) {
+      _recordFailure(account, '同步其他来源收藏', error);
       if (!context.mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('同步其他来源收藏失败：$error')));

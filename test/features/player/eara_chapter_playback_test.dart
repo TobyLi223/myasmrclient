@@ -29,6 +29,10 @@ void main() {
     expect(clipping.child.uri.host, 'v.weeab0o.xyz');
     expect(clipping.child.uri.path, '/RJ01778894.m3u8');
     expect(clipping.child.uri.hasFragment, isFalse);
+    expect(
+      (clipping.child as ja.HlsAudioSource).cacheNamespace,
+      'eara:153256:chapter-2',
+    );
   });
 
   test('ordinary media URLs remain unclipped and unchanged', () {
@@ -44,6 +48,21 @@ void main() {
 
     expect(source, isA<ja.UriAudioSource>());
     expect((source as ja.UriAudioSource).uri.host, 'media.example');
+  });
+
+  test('Japanese ASMR HLS playback opts into media verification', () {
+    final source = audioSourceForQueueItem(
+      AudioQueueItem(
+        uri: Uri.parse('https://v.weeab0o.xyz/track.m3u8'),
+        headers: const {'Referer': 'https://japaneseasmr.com/'},
+        id: 'japanese-asmr:153431:audio',
+        title: 'Track',
+        album: 'Work',
+      ),
+    );
+
+    expect(source, isA<ja.HlsAudioSource>());
+    expect((source as ja.HlsAudioSource).allowInteractiveVerification, isTrue);
   });
 
   test('Eara final chapter keeps its open-ended range', () {

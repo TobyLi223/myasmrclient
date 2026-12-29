@@ -18,7 +18,7 @@ The app version is maintained in `pubspec.yaml` using
 - When building with Flutter CLI overrides, keep `--build-name` and
   `--build-number` aligned with the version documented in `pubspec.yaml`.
 
-Current version: `1.0.5-a+5`.
+Current version: `0.5.0-b+13`.
 
-Android displays the alpha channel without the separator, so this build is
-shown as `1.0.5a` in Android package metadata.
+Android displays the beta channel without the separator, so this build is
+shown as `0.5.0b` in Android package metadata.

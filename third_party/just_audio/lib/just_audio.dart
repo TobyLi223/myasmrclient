@@ -184,7 +184,10 @@ class AudioPlayer {
   WebCrossOrigin? _webCrossOrigin;
   String _webSinkId = '';
   final bool _androidApplyAudioAttributes;
-  final bool _handleAudioSessionActivation;
+  bool _handleAudioSessionActivation;
+  double _volumeMultiplier = 1.0;
+  bool _reverseChannels = false;
+  bool _mergeChannels = false;
 
   /// Counts how many times [_setPlatformActive] is called.
   int _activationCount = 0;
@@ -1121,6 +1124,23 @@ class AudioPlayer {
     await playCompleter.future;
   }
 
+  /// Changes whether this player requests Android/iOS audio-session focus
+  /// before starting playback.
+  ///
+  /// When disabled, the native player keeps playing without claiming the
+  /// shared audio focus, which allows it to mix with another media app.
+  /// Re-enabling the option while already playing requests the session again.
+  Future<void> setHandleAudioSessionActivation(bool enabled) async {
+    if (_disposed || _handleAudioSessionActivation == enabled) return;
+    _handleAudioSessionActivation = enabled;
+    final audioSession = await AudioSession.instance;
+    if (enabled) {
+      if (playing) await audioSession.setActive(true);
+    } else {
+      await audioSession.setActive(false);
+    }
+  }
+
   /// Pauses the currently playing media. This method does nothing if
   /// ![playing].
   Future<void> pause() async {
@@ -1179,6 +1199,45 @@ class AudioPlayer {
     if (_disposed) return;
     _volumeSubject.add(volume);
     await (await _platform).setVolume(SetVolumeRequest(volume: volume));
+  }
+
+  /// Sets an app-level output gain multiplier on Android.
+  ///
+  /// The Android implementation uses a [LoudnessEnhancer] for values above
+  /// normal volume. Other platforms keep their normal volume behaviour.
+  Future<void> setVolumeMultiplier(final double multiplier) async {
+    if (_disposed) return;
+    _volumeMultiplier = multiplier.clamp(1.0, 8.0).toDouble();
+    await _applyCustomAudioSettings();
+  }
+
+  /// Sets the app's left/right channel processing flags on Android.
+  Future<void> setChannelModes({
+    required bool reverseChannels,
+    required bool mergeChannels,
+  }) async {
+    if (_disposed) return;
+    _reverseChannels = reverseChannels;
+    _mergeChannels = mergeChannels;
+    await _applyCustomAudioSettings();
+  }
+
+  Future<void> _applyCustomAudioSettings() async {
+    if (!_isAndroid() || _id == null || _platformValue is _IdleAudioPlayer) {
+      return;
+    }
+    final channel = MethodChannel('com.ryanheise.just_audio.methods.$_id');
+    try {
+      await channel.invokeMethod<void>('setVolumeMultiplier', {
+        'multiplier': _volumeMultiplier,
+      });
+      await channel.invokeMethod<void>('setChannelModes', {
+        'reverseChannels': _reverseChannels,
+        'mergeChannels': _mergeChannels,
+      });
+    } on MissingPluginException {
+      // Non-Android platform implementations do not expose these app methods.
+    }
   }
 
   /// Sets whether silence should be skipped in audio playback. (Currently
@@ -1742,6 +1801,8 @@ class AudioPlayer {
           await audioEffect._activate(platform);
           if (checkInterruption()) return inactiveResult(platform);
         }
+        await _applyCustomAudioSettings();
+        if (checkInterruption()) return inactiveResult(platform);
         if (playing) {
           _sendPlayRequest(platform, playCompleter);
         }
@@ -2817,6 +2878,7 @@ abstract class UriAudioSource extends IndexedAudioSource {
 /// your device to forward HTTP requests with headers included.
 class ProgressiveAudioSource extends UriAudioSource {
   final ProgressiveAudioSourceOptions? options;
+  final bool allowInteractiveVerification;
 
   ProgressiveAudioSource(
     super.uri, {
@@ -2824,16 +2886,41 @@ class ProgressiveAudioSource extends UriAudioSource {
     super.tag,
     super.duration,
     this.options,
+    this.allowInteractiveVerification = false,
   });
 
   @override
-  AudioSourceMessage _toMessage() => ProgressiveAudioSourceMessage(
-        id: _id,
-        uri: _effectiveUri.toString(),
-        headers: _mergedHeaders,
-        tag: tag,
-        options: options?._toMessage(),
-      );
+  AudioSourceMessage _toMessage() {
+    final message = ProgressiveAudioSourceMessage(
+      id: _id,
+      uri: _effectiveUri.toString(),
+      headers: _mergedHeaders,
+      tag: tag,
+      options: options?._toMessage(),
+    );
+    return allowInteractiveVerification
+        ? _VerifiedProgressiveAudioSourceMessage(message)
+        : message;
+  }
+}
+
+class _VerifiedProgressiveAudioSourceMessage
+    extends ProgressiveAudioSourceMessage {
+  _VerifiedProgressiveAudioSourceMessage(
+    ProgressiveAudioSourceMessage source,
+  ) : super(
+          id: source.id,
+          uri: source.uri,
+          headers: source.headers,
+          tag: source.tag,
+          options: source.options,
+        );
+
+  @override
+  Map<dynamic, dynamic> toMap() => <dynamic, dynamic>{
+        ...super.toMap(),
+        'allowInteractiveVerification': true,
+      };
 }
 
 /// An [AudioSource] representing a DASH stream. The following URI schemes are
@@ -2878,17 +2965,62 @@ class DashAudioSource extends UriAudioSource {
 /// If headers are set, just_audio will create a cleartext local HTTP proxy on
 /// your device to forward HTTP requests with headers included.
 class HlsAudioSource extends UriAudioSource {
-  HlsAudioSource(Uri uri,
-      {Map<String, String>? headers, dynamic tag, Duration? duration})
-      : super(uri, headers: headers, tag: tag, duration: duration);
+  HlsAudioSource(
+    Uri uri, {
+    Map<String, String>? headers,
+    dynamic tag,
+    Duration? duration,
+    this.cacheNamespace,
+    this.allowInteractiveVerification = false,
+  }) : super(uri, headers: headers, tag: tag, duration: duration);
+
+  /// Stable application namespace used only for native HLS segment caching.
+  ///
+  /// This is kept separate from [_id], which belongs to just_audio's source
+  /// registry and must remain unique for every source instance.
+  final String? cacheNamespace;
+  final bool allowInteractiveVerification;
 
   @override
-  AudioSourceMessage _toMessage() => HlsAudioSourceMessage(
-        id: _id,
-        uri: _effectiveUri.toString(),
-        headers: _mergedHeaders,
-        tag: tag,
-      );
+  AudioSourceMessage _toMessage() {
+    final message = HlsAudioSourceMessage(
+      id: _id,
+      uri: _effectiveUri.toString(),
+      headers: _mergedHeaders,
+      tag: tag,
+    );
+    final namespace = cacheNamespace;
+    return namespace == null && !allowInteractiveVerification
+        ? message
+        : _NamespacedHlsAudioSourceMessage(
+            message,
+            namespace,
+            allowInteractiveVerification,
+          );
+  }
+}
+
+class _NamespacedHlsAudioSourceMessage extends HlsAudioSourceMessage {
+  _NamespacedHlsAudioSourceMessage(
+    HlsAudioSourceMessage source,
+    this.cacheNamespace,
+    this.allowInteractiveVerification,
+  ) : super(
+          id: source.id,
+          uri: source.uri,
+          headers: source.headers,
+          tag: source.tag,
+        );
+
+  final String? cacheNamespace;
+  final bool allowInteractiveVerification;
+
+  @override
+  Map<dynamic, dynamic> toMap() => <dynamic, dynamic>{
+        ...super.toMap(),
+        if (cacheNamespace != null) 'cacheNamespace': cacheNamespace,
+        if (allowInteractiveVerification) 'allowInteractiveVerification': true,
+      };
 }
 
 /// An [AudioSource] for a period of silence.
@@ -3366,15 +3498,42 @@ class StreamAudioResponse {
   });
 }
 
+/// Loads an HTTP response for [LockCachingAudioSource].
+@experimental
+typedef LockCachingAudioSourceHttpRequest
+    = Future<LockCachingAudioSourceHttpResponse> Function(
+  Uri uri, {
+  required Map<String, String> headers,
+});
+
+/// An HTTP response returned by [LockCachingAudioSourceHttpRequest].
+@experimental
+class LockCachingAudioSourceHttpResponse {
+  final int statusCode;
+  final int? contentLength;
+  final String? contentType;
+  final String? acceptRanges;
+  final Stream<List<int>> stream;
+
+  const LockCachingAudioSourceHttpResponse({
+    required this.statusCode,
+    required this.contentLength,
+    required this.contentType,
+    required this.acceptRanges,
+    required this.stream,
+  });
+}
+
 /// This is an experimental audio source that caches the audio while it is being
 /// downloaded and played. It is not supported on platforms that do not provide
 /// access to the file system (e.g. web).
 @experimental
 class LockCachingAudioSource extends StreamAudioSource {
-  Future<HttpClientResponse>? _response;
+  Future<void>? _response;
   final Uri uri;
   final Map<String, String>? headers;
   final Future<File> cacheFile;
+  final LockCachingAudioSourceHttpRequest? httpRequest;
   int _progress = 0;
   final _requests = <_StreamingByteRangeRequest>[];
   final _downloadProgressSubject = BehaviorSubject<double>();
@@ -3390,6 +3549,7 @@ class LockCachingAudioSource extends StreamAudioSource {
     this.uri, {
     this.headers,
     File? cacheFile,
+    this.httpRequest,
     dynamic tag,
   })  : cacheFile =
             cacheFile != null ? Future.value(cacheFile) : _getCacheFile(uri),
@@ -3469,7 +3629,7 @@ class LockCachingAudioSource extends StreamAudioSource {
   /// 3. If the byte range request is entirely outside the cached region, a
   /// separate HTTP request is made to fulfill it while the download of the
   /// entire file continues in parallel.
-  Future<HttpClientResponse> _fetch() async {
+  Future<void> _fetch() async {
     _downloading = true;
     final cacheFile = await this.cacheFile;
     final partialCacheFile = await _partialCacheFile;
@@ -3477,21 +3637,20 @@ class LockCachingAudioSource extends StreamAudioSource {
     File getEffectiveCacheFile() =>
         partialCacheFile.existsSync() ? partialCacheFile : cacheFile;
 
-    final httpClient = _createHttpClient(userAgent: _player?._userAgent);
-    final httpRequest = await _getUrl(httpClient, uri, headers: headers);
-    final response = await httpRequest.close();
+    final opened = await _openHttpRequest(headers ?? const {});
+    final response = opened.response;
+    final httpClient = opened.client;
     if (response.statusCode != 200) {
-      httpClient.close();
+      await _cancelHttpResponse(response, httpClient);
       throw Exception('HTTP Status Error: ${response.statusCode}');
     }
     (await _partialCacheFile).createSync(recursive: true);
     // TODO: Should close sink after done, but it throws an error.
     // ignore: close_sinks
     final sink = (await _partialCacheFile).openWrite();
-    final sourceLength =
-        response.contentLength == -1 ? null : response.contentLength;
-    final mimeType = response.headers.contentType.toString();
-    final acceptRanges = response.headers.value(HttpHeaders.acceptRangesHeader);
+    final sourceLength = response.contentLength;
+    final mimeType = response.contentType ?? 'audio/mpeg';
+    final acceptRanges = response.acceptRanges;
     final originSupportsRangeRequests =
         acceptRanges != null && acceptRanges != 'none';
     final mimeFile = await _mimeFile;
@@ -3507,7 +3666,7 @@ class LockCachingAudioSource extends StreamAudioSource {
     }
 
     _progress = 0;
-    subscription = response.listen((data) async {
+    subscription = response.stream.listen((data) async {
       _progress += data.length;
       final newPercentProgress = (sourceLength == null)
           ? 0
@@ -3592,16 +3751,14 @@ class LockCachingAudioSource extends StreamAudioSource {
         _requests.remove(request);
         final start = request.start!;
         final end = request.end ?? sourceLength;
-        final httpClient = _createHttpClient(userAgent: _player?._userAgent);
-
         final rangeRequest = _HttpRangeRequest(start, end);
-        _getUrl(httpClient, uri, headers: {
+        _openHttpRequest({
           if (headers != null) ...headers!,
           HttpHeaders.rangeHeader: rangeRequest.header,
-        }).then((httpRequest) async {
-          final response = await httpRequest.close();
+        }).then((openedRange) async {
+          final response = openedRange.response;
           if (response.statusCode != 206) {
-            httpClient.close();
+            await _cancelHttpResponse(response, openedRange.client);
             throw Exception('HTTP Status Error: ${response.statusCode}');
           }
           request.complete(StreamAudioResponse(
@@ -3610,7 +3767,7 @@ class LockCachingAudioSource extends StreamAudioSource {
             contentLength: end != null ? end - start : null,
             offset: start,
             contentType: mimeType,
-            stream: response.asBroadcastStream(),
+            stream: response.stream.asBroadcastStream(),
           ));
         }, onError: (dynamic e, StackTrace? stackTrace) {
           request.fail(e, stackTrace);
@@ -3622,31 +3779,37 @@ class LockCachingAudioSource extends StreamAudioSource {
       if (sourceLength == null) {
         updateProgress(100);
       }
+      await sink.close();
+      (await _partialCacheFile).renameSync(cacheFile.path);
       for (var cacheResponse in inProgressResponses) {
         if (!cacheResponse.controller.isClosed) {
           cacheResponse.controller.close();
         }
       }
-      (await _partialCacheFile).renameSync(cacheFile.path);
       await subscription.cancel();
-      httpClient.close();
+      httpClient?.close();
       _downloading = false;
     }, onError: (Object e, StackTrace stackTrace) async {
+      try {
+        await sink.close();
+      } on Object {
+        // The stream error may already have closed the sink.
+      }
       (await _partialCacheFile).deleteSync();
-      httpClient.close();
+      httpClient?.close(force: true);
       // Fail all pending requests
       for (final req in _requests) {
         req.fail(e, stackTrace);
       }
       _requests.clear();
+      _response = null;
+      _downloading = false;
       // Close all in progress requests
       for (final res in inProgressResponses) {
         res.controller.addError(e, stackTrace);
         res.controller.close();
       }
-      _downloading = false;
     }, cancelOnError: true);
-    return response;
   }
 
   @override
@@ -3665,15 +3828,16 @@ class LockCachingAudioSource extends StreamAudioSource {
     }
     final byteRangeRequest = _StreamingByteRangeRequest(start, end);
     _requests.add(byteRangeRequest);
-    _response ??=
-        _fetch().catchError((dynamic error, StackTrace? stackTrace) async {
+    _response ??= _fetch().catchError((dynamic error, StackTrace? stackTrace) {
       // So that we can restart later
       _response = null;
+      _downloading = false;
       // Cancel any pending request
-      for (final req in _requests) {
+      final pendingRequests = _requests.toList(growable: false);
+      _requests.clear();
+      for (final req in pendingRequests) {
         req.fail(error, stackTrace);
       }
-      return Future<HttpClientResponse>.error(error as Object, stackTrace);
     });
     return byteRangeRequest.future.then((response) {
       response.stream.listen((event) {}, onError: (Object e, StackTrace st) {
@@ -3686,6 +3850,48 @@ class LockCachingAudioSource extends StreamAudioSource {
       });
       return response;
     });
+  }
+
+  Future<({LockCachingAudioSourceHttpResponse response, HttpClient? client})>
+      _openHttpRequest(Map<String, String> requestHeaders) async {
+    final requestLoader = httpRequest;
+    if (requestLoader != null) {
+      return (
+        response: await requestLoader(uri, headers: requestHeaders),
+        client: null,
+      );
+    }
+
+    final client = _createHttpClient(userAgent: _player?._userAgent);
+    try {
+      final request = await _getUrl(client, uri, headers: requestHeaders);
+      final response = await request.close();
+      return (
+        response: LockCachingAudioSourceHttpResponse(
+          statusCode: response.statusCode,
+          contentLength:
+              response.contentLength < 0 ? null : response.contentLength,
+          contentType: response.headers.contentType?.toString(),
+          acceptRanges: response.headers.value(HttpHeaders.acceptRangesHeader),
+          stream: response,
+        ),
+        client: client,
+      );
+    } on Object {
+      client.close(force: true);
+      rethrow;
+    }
+  }
+
+  Future<void> _cancelHttpResponse(
+    LockCachingAudioSourceHttpResponse response,
+    HttpClient? client,
+  ) async {
+    if (client != null) {
+      client.close(force: true);
+      return;
+    }
+    await response.stream.listen((_) {}).cancel();
   }
 }
 

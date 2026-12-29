@@ -26,9 +26,12 @@ import androidx.media3.common.Tracks;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences;
 import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.exoplayer.NoSampleRenderer;
 import androidx.media3.exoplayer.Renderer;
 import androidx.media3.exoplayer.RenderersFactory;
+import androidx.media3.exoplayer.audio.AudioSink;
+import androidx.media3.exoplayer.audio.DefaultAudioSink;
 import androidx.media3.extractor.DefaultExtractorsFactory;
 import androidx.media3.common.Metadata;
 import androidx.media3.exoplayer.metadata.MetadataOutput;
@@ -51,6 +54,7 @@ import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import com.asmrclient.mediahttp.MediaHttpClient;
+import com.asmrclient.mediahttp.MediaCache;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.util.Util;
 import io.flutter.Log;
@@ -103,6 +107,10 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
     private List<Object> rawAudioEffects;
     private List<AudioEffect> audioEffects = new ArrayList<AudioEffect>();
     private Map<String, AudioEffect> audioEffectsMap = new HashMap<String, AudioEffect>();
+    private final ChannelMatrixAudioProcessor channelMatrixAudioProcessor =
+        new ChannelMatrixAudioProcessor();
+    private LoudnessEnhancer volumeLoudnessEnhancer;
+    private float volumeMultiplier = 1.0f;
     private int lastPlaylistLength = 0;
     private Map<String, Object> pendingPlaybackEvent;
 
@@ -223,6 +231,7 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         }
         clearAudioEffects();
         if (this.audioSessionId != null) {
+            configureVolumeEnhancer();
             for (Object rawAudioEffect : rawAudioEffects) {
                 Map<?, ?> json = (Map<?, ?>)rawAudioEffect;
                 AudioEffect audioEffect = decodeAudioEffect(rawAudioEffect, this.audioSessionId);
@@ -399,6 +408,21 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
 
     @Override
     public void onPlayerError(PlaybackException error) {
+        final Throwable cause = error.getCause();
+        final String causeType = cause == null
+            ? "none"
+            : cause.getClass().getSimpleName();
+        final String causeMessage = cause == null || cause.getMessage() == null
+            ? ""
+            : ": " + cause.getMessage();
+        final String diagnosticMessage = error.getMessage()
+            + (cause == null ? "" : " [cause=" + causeType + causeMessage + "]");
+        Log.e(
+            TAG,
+            "Playback failure code=" + error.errorCode
+                + " message=" + error.getMessage()
+                + " cause=" + causeType,
+            error);
         if (error instanceof ExoPlaybackException) {
             final ExoPlaybackException exoError = (ExoPlaybackException)error;
             switch (exoError.type) {
@@ -418,10 +442,10 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
                 Log.e(TAG, "default ExoPlaybackException: playback failed");
             }
             // TODO: send both errorCode and type
-            sendError(exoError.type, exoError.getMessage(), mapOf("index", currentIndex));
+            sendError(exoError.type, diagnosticMessage, mapOf("index", currentIndex));
         } else {
             Log.e(TAG, "default PlaybackException: playback failed");
-            sendError(error.errorCode, error.getMessage(), mapOf("index", currentIndex));
+            sendError(error.errorCode, diagnosticMessage, mapOf("index", currentIndex));
         }
     }
 
@@ -460,6 +484,16 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
                 break;
             case "setSpeed":
                 setSpeed((float) ((double) ((Double) call.argument("speed"))));
+                result.success(new HashMap<String, Object>());
+                break;
+            case "setVolumeMultiplier":
+                setVolumeMultiplier((float) ((double) ((Double) call.argument("multiplier"))));
+                result.success(new HashMap<String, Object>());
+                break;
+            case "setChannelModes":
+                setChannelModes(
+                    (Boolean) call.argument("reverseChannels"),
+                    (Boolean) call.argument("mergeChannels"));
                 result.success(new HashMap<String, Object>());
                 break;
             case "setPitch":
@@ -636,7 +670,16 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         String id = (String)map.get("id");
         switch ((String)map.get("type")) {
         case "progressive":
-            return new ProgressiveMediaSource.Factory(buildDataSourceFactory(mapGet(map, "headers")), buildExtractorsFactory(mapGet(map, "options")))
+            boolean verifyProgressive =
+                    Boolean.TRUE.equals(map.get("allowInteractiveVerification"));
+            ProgressiveMediaSource.Factory progressiveFactory = new ProgressiveMediaSource.Factory(
+                    buildDataSourceFactory(mapGet(map, "headers"), verifyProgressive),
+                    buildExtractorsFactory(mapGet(map, "options")));
+            if (verifyProgressive) {
+                progressiveFactory.setLoadErrorHandlingPolicy(
+                        new JapaneseAsmrMediaLoadErrorPolicy());
+            }
+            return progressiveFactory
                     .createMediaSource(new MediaItem.Builder()
                             .setUri(Uri.parse((String)map.get("uri")))
                             .setTag(id)
@@ -649,11 +692,22 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
                             .setTag(id)
                             .build());
         case "hls":
-            return new HlsMediaSource.Factory(buildDataSourceFactory(mapGet(map, "headers")))
-                    .createMediaSource(new MediaItem.Builder()
-                            .setUri(Uri.parse((String)map.get("uri")))
-                            .setMimeType(MimeTypes.APPLICATION_M3U8)
-                            .build());
+            boolean allowInteractiveVerification =
+                    Boolean.TRUE.equals(map.get("allowInteractiveVerification"));
+            HlsMediaSource.Factory hlsFactory = new HlsMediaSource.Factory(MediaCache.dataSourceFactory(
+                    context,
+                    castToStringMap(mapGet(map, "headers")),
+                    (String)map.get("cacheNamespace"),
+                    allowInteractiveVerification,
+                    allowInteractiveVerification));
+            if (allowInteractiveVerification) {
+                hlsFactory.setLoadErrorHandlingPolicy(new JapaneseAsmrHlsLoadErrorPolicy());
+            }
+            return hlsFactory.createMediaSource(new MediaItem.Builder()
+                    .setUri(Uri.parse((String)map.get("uri")))
+                    .setMimeType(MimeTypes.APPLICATION_M3U8)
+                    .setTag(id)
+                    .build());
         case "silence":
             return new SilenceMediaSource.Factory()
                     .setDurationUs(getLong(map.get("duration")))
@@ -727,9 +781,64 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
             it.remove();
         }
         audioEffectsMap.clear();
+        if (volumeLoudnessEnhancer != null) {
+            volumeLoudnessEnhancer.release();
+            volumeLoudnessEnhancer = null;
+        }
+    }
+
+    private void configureVolumeEnhancer() {
+        if (audioSessionId == null || Build.VERSION.SDK_INT < 19) {
+            return;
+        }
+        if (volumeLoudnessEnhancer != null) {
+            return;
+        }
+        try {
+            volumeLoudnessEnhancer = new LoudnessEnhancer(audioSessionId);
+            applyVolumeMultiplier();
+        } catch (RuntimeException e) {
+            volumeLoudnessEnhancer = null;
+            Log.w(TAG, "Unable to initialize volume enhancer", e);
+        }
+    }
+
+    private void applyVolumeMultiplier() {
+        if (player == null) return;
+        if (volumeLoudnessEnhancer == null || Build.VERSION.SDK_INT < 19) {
+            player.setVolume(Math.min(1.0f, volumeMultiplier));
+            return;
+        }
+        player.setVolume(1.0f);
+        final int targetGainMillibels = (int) Math.round(
+            20.0 * Math.log10(Math.max(1.0f, volumeMultiplier)) * 100.0);
+        try {
+            volumeLoudnessEnhancer.setTargetGain(targetGainMillibels);
+            volumeLoudnessEnhancer.setEnabled(volumeMultiplier > 1.0f);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Unable to apply volume multiplier", e);
+            player.setVolume(Math.min(1.0f, volumeMultiplier));
+        }
+    }
+
+    private void setVolumeMultiplier(float multiplier) {
+        volumeMultiplier = Math.max(1.0f, Math.min(8.0f, multiplier));
+        configureVolumeEnhancer();
+        applyVolumeMultiplier();
+    }
+
+    private void setChannelModes(boolean reverseChannels, boolean mergeChannels) {
+        channelMatrixAudioProcessor.setReverseChannels(reverseChannels);
+        channelMatrixAudioProcessor.setMergeChannels(mergeChannels);
     }
 
     private DataSource.Factory buildDataSourceFactory(Map<?, ?> headers) {
+        return buildDataSourceFactory(headers, false);
+    }
+
+    private DataSource.Factory buildDataSourceFactory(
+            Map<?, ?> headers,
+            boolean allowInteractiveVerification) {
         final Map<String, String> stringHeaders = castToStringMap(headers);
         String userAgent = null;
         if (stringHeaders != null) {
@@ -741,7 +850,10 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         if (userAgent == null) {
             userAgent = Util.getUserAgent(context, "just_audio");
         }
-        OkHttpDataSource.Factory httpDataSourceFactory = new OkHttpDataSource.Factory(MediaHttpClient.get())
+        OkHttpDataSource.Factory httpDataSourceFactory = new OkHttpDataSource.Factory(
+                allowInteractiveVerification
+                        ? MediaHttpClient.forJapaneseAsmrMedia(true)
+                        : MediaHttpClient.get())
             .setUserAgent(userAgent);
         if (stringHeaders != null && stringHeaders.size() > 0) {
             httpDataSourceFactory.setDefaultRequestProperties(stringHeaders);
@@ -777,7 +889,20 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
     private void ensurePlayerInitialized() {
         if (player == null) {
             RenderersFactory renderersFactory = (eventHandler, videoListener, audioListener, textOutput, metadataOutput) -> {
-                Renderer[] defaultRenderers = new DefaultRenderersFactory(context)
+                DefaultRenderersFactory defaultRenderersFactory = new DefaultRenderersFactory(context) {
+                    @Override
+                    protected AudioSink buildAudioSink(
+                        Context sinkContext,
+                        boolean enableFloatOutput,
+                        boolean enableAudioTrackPlaybackParams) {
+                        return new DefaultAudioSink.Builder(sinkContext)
+                            .setAudioProcessors(new AudioProcessor[] {channelMatrixAudioProcessor})
+                            .setEnableFloatOutput(enableFloatOutput)
+                            .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                            .build();
+                    }
+                };
+                Renderer[] defaultRenderers = defaultRenderersFactory
                     .createRenderers(eventHandler, videoListener, audioListener, textOutput, metadataOutput);
                 Renderer[] allRenderers = Arrays.copyOf(defaultRenderers, defaultRenderers.length + 1);
                 allRenderers[defaultRenderers.length] = new ObserverRenderer();

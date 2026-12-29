@@ -13,11 +13,13 @@ class VideoPlayerScreen extends StatefulWidget {
   const VideoPlayerScreen({
     super.key,
     required this.track,
+    this.sourceKey,
     this.headers = const {},
     this.playback,
   });
 
   final TrackNode track;
+  final String? sourceKey;
   final Map<String, String> headers;
   final PlaybackController? playback;
 
@@ -46,7 +48,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     }
     final controller = VideoPlayerController.networkUrl(
       uri,
-      httpHeaders: {...mediaRequestHeaders(uri), ...widget.headers},
+      httpHeaders: {
+        ...mediaRequestHeaders(uri, sourceKey: widget.sourceKey),
+        ...widget.headers,
+      },
     );
     _controller = controller;
     await controller.initialize();
@@ -62,6 +67,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   void didUpdateWidget(covariant VideoPlayerScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.track != widget.track ||
+        oldWidget.sourceKey != widget.sourceKey ||
         oldWidget.headers != widget.headers) {
       final oldController = _controller;
       _controller = null;

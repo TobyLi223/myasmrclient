@@ -1,6 +1,8 @@
 import 'package:asmr_client/data/local/app_database.dart';
 import 'package:asmr_client/data/local/app_settings_repository.dart';
 import 'package:asmr_client/domain/card_tag_category.dart';
+import 'package:asmr_client/domain/price_tag_color_scheme.dart';
+import 'package:asmr_client/features/media/image_ocr_service.dart';
 import 'package:asmr_client/features/settings/app_settings_controller.dart';
 import 'package:asmr_client/features/settings/settings_screen.dart';
 import 'package:material_ui/material_ui.dart';
@@ -30,6 +32,90 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('skip duration controls default to 15 seconds without settings', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(body: SettingsScreen(defaultDiscoverySource: 'eara')),
+      ),
+    );
+
+    await revealSetting(tester, 'settings-forward-skip-15');
+    await revealSetting(tester, 'settings-rewind-skip-15');
+  });
+
+  testWidgets(
+    'settings editor opens the keyboard only after the input is tapped',
+    (tester) async {
+      final database = (await tester.runAsync(
+        () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
+      ))!;
+      final controller = AppSettingsController(
+        AppSettingsRepository(database: database),
+      );
+      await tester.runAsync(controller.load);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SettingsScreen(
+              defaultDiscoverySource: 'eara',
+              controller: controller,
+            ),
+          ),
+        ),
+      );
+      await revealSetting(tester, 'settings-playback-speed-1.0');
+      await tester.tap(
+        find.byKey(const ValueKey('settings-playback-speed-1.0')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.testTextInput.isVisible, isFalse);
+      final editor = find.byType(TextField).last;
+      await tester.tap(editor);
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      await tester.tap(find.text('取消').last);
+      await tester.pumpAndSettle();
+      expect(tester.testTextInput.isVisible, isFalse);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      controller.dispose();
+      await tester.runAsync(database.close);
+    },
+  );
+
+  testWidgets(
+    'translation settings omit Google Cloud and expose optional OCR',
+    (tester) async {
+      final ocr = _FakeImageOcrService();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SettingsScreen(defaultDiscoverySource: 'eara', imageOcr: ocr),
+          ),
+        ),
+      );
+      await revealSetting(tester, 'settings-translation-provider-google');
+      expect(find.text('Google 翻译网页接口（免密实验）'), findsOneWidget);
+      expect(find.text('Google Cloud Translation'), findsNothing);
+
+      await revealSetting(tester, 'settings-image-ocr');
+      expect(find.text('日文图片 OCR 模型'), findsOneWidget);
+      expect(find.textContaining('150 MiB'), findsOneWidget);
+      expect(find.textContaining('手动下载'), findsOneWidget);
+      expect(ocr.downloadRequests, 0);
+      await tester.tap(find.byTooltip('下载 OCR 模型'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(ocr.downloadRequests, 1);
+    },
+  );
+
   testWidgets('available settings are editable and no longer marked missing', (
     tester,
   ) async {
@@ -52,6 +138,8 @@ void main() {
       ),
     );
 
+    expect(find.text('启用字幕'), findsNothing);
+    expect(find.byKey(const ValueKey('settings-show-subtitles')), findsNothing);
     expect(find.text('网页端未接入的功能'), findsNothing);
     expect(
       find.byKey(const ValueKey('settings-harmonized-tags')),
@@ -63,10 +151,29 @@ void main() {
       'settings-personalized-recommendations',
       'settings-similar-works',
       'settings-smart-path',
-      'settings-burn-in-protection',
+      'settings-ignore-audio-focus',
     ]) {
       await revealSetting(tester, key);
     }
+    final ignoreAudioFocus = find.byKey(
+      const ValueKey('settings-ignore-audio-focus'),
+    );
+    expect(tester.widget<SwitchListTile>(ignoreAudioFocus).value, isFalse);
+    await tester.tap(ignoreAudioFocus);
+    await tester.pumpAndSettle();
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    );
+    await tester.pumpAndSettle();
+    expect(controller.settings.ignoreAudioFocus, isTrue);
+    expect(
+      (await tester.runAsync(controller.repository.load))!.ignoreAudioFocus,
+      isTrue,
+    );
+    expect(
+      find.byKey(const ValueKey('settings-burn-in-protection')),
+      findsNothing,
+    );
 
     final globalFilter = find.byKey(const ValueKey('settings-global-filter'));
     await revealSetting(tester, 'settings-global-filter', scrollDown: false);
@@ -195,4 +302,86 @@ void main() {
     controller.dispose();
     await tester.runAsync(database.close);
   });
+
+  testWidgets('price tag color scheme can be changed and persists', (
+    tester,
+  ) async {
+    final database = (await tester.runAsync(
+      () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
+    ))!;
+    final controller = AppSettingsController(
+      AppSettingsRepository(database: database),
+    );
+    await tester.runAsync(controller.load);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SettingsScreen(
+            defaultDiscoverySource: 'eara',
+            controller: controller,
+          ),
+        ),
+      ),
+    );
+
+    final anchorsCard = find.byKey(
+      const ValueKey('settings-price-tag-scheme-five-anchors'),
+    );
+    await tester.ensureVisible(anchorsCard);
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('settings-price-tag-scheme-low-noise')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('settings-price-tag-scheme-market-bands')),
+      findsOneWidget,
+    );
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('settings-price-tag-scheme-market-bands')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(
+          const ValueKey('settings-price-tag-scheme-market-bands'),
+        ),
+        matching: find.byType(RadioListTile<PriceTagColorScheme>),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      controller.settings.priceTagColorScheme,
+      PriceTagColorScheme.marketBands,
+    );
+    expect(
+      (await tester.runAsync(controller.repository.load))!.priceTagColorScheme,
+      PriceTagColorScheme.marketBands,
+    );
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    controller.dispose();
+    await tester.runAsync(database.close);
+  });
+}
+
+class _FakeImageOcrService extends ImageOcrService {
+  var downloadRequests = 0;
+  var statusRequests = 0;
+
+  @override
+  Future<ImageOcrStatus> status() async {
+    statusRequests++;
+    return const ImageOcrStatus(supported: true, available: false);
+  }
+
+  @override
+  Future<void> download() async {
+    downloadRequests++;
+  }
 }

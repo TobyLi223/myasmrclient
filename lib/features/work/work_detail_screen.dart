@@ -1,13 +1,17 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../../app/developer_log.dart';
 import '../../app/route_names.dart';
+import '../../app/detail_navigation_gate.dart';
 import '../../data/local/work_repository.dart';
+import '../../data/translation_service.dart';
 import '../../domain/card_tag_category.dart';
+import '../../domain/japanese_asmr_entry.dart';
 import '../../domain/media_kind.dart';
 import '../../domain/source_display_name.dart';
 import '../../domain/source_host_policy.dart';
@@ -19,21 +23,25 @@ import '../../domain/work.dart';
 import '../account/asmr_one_account_controller.dart';
 import '../media/image_viewer_screen.dart';
 import '../media/media_file_service.dart';
+import '../media/media_download_service.dart';
 import '../media/text_document_viewer_screen.dart';
 import '../media/video_player_screen.dart';
 import '../player/playback_controller.dart';
 import '../player/player_layout.dart';
 import '../saved/saved_work_collections_dialog.dart';
 import '../settings/app_settings_scope.dart';
+import '../settings/translation_service_scope.dart';
 import '../../widgets/cached_cover_image.dart';
 import '../../domain/work_card_metadata.dart';
+import 'japanese_asmr_browser.dart';
+import 'track_tree_model.dart';
 
 String? playbackUrlForTrack(
   TrackNode track, {
   required String sourceKey,
   String playbackQuality = 'quality',
 }) {
-  if (sourceKey == 'eara' || sourceKey == 'jp-asmr') {
+  if (sourceKey == 'eara') {
     final streamUrl = track.streamUrl;
     final preferred = streamUrl?.contains('#eara-chapter=') == true
         ? streamUrl
@@ -45,6 +53,172 @@ String? playbackUrlForTrack(
     if (lowQualityUrl != null) return lowQualityUrl;
   }
   return track.streamUrl ?? track.downloadUrl;
+}
+
+Map<String, dynamic> _sourceMetadata(SourceWork source) {
+  final json = source.metadataJson;
+  if (json == null || json.trim().isEmpty) return const {};
+  try {
+    final decoded = jsonDecode(json);
+    return decoded is Map<String, dynamic> ? decoded : const {};
+  } on FormatException {
+    return const {};
+  }
+}
+
+String? _metadataText(Map<String, dynamic> metadata, String key) {
+  final value = metadata[key];
+  return value is String && value.trim().isNotEmpty ? value.trim() : null;
+}
+
+List<String> _metadataStrings(Map<String, dynamic> metadata, String key) {
+  final value = metadata[key];
+  if (value is! List) return const [];
+  return [
+    for (final item in value)
+      if (item is String && item.trim().isNotEmpty) item.trim(),
+  ];
+}
+
+class _DownloadableTrack {
+  const _DownloadableTrack({
+    required this.source,
+    required this.track,
+    required this.relativePath,
+  });
+
+  final SourceWork source;
+  final TrackNode track;
+  final String relativePath;
+
+  String get taskKey =>
+      '${source.sourceKey}|${source.sourceId}|${track.trackKey}';
+
+  bool get usesHlsCache {
+    final uri = Uri.tryParse(track.downloadUrl ?? track.streamUrl ?? '');
+    return uri != null &&
+        (uri.path.toLowerCase().endsWith('.m3u8') ||
+            uri.fragment.toLowerCase().endsWith('.m3u8') ||
+            uri.fragment.startsWith('eara-chapter='));
+  }
+}
+
+class _DownloadSelectionDialog extends StatefulWidget {
+  const _DownloadSelectionDialog({
+    required this.entries,
+    required this.sourceName,
+  });
+
+  final List<_DownloadableTrack> entries;
+  final String Function(String sourceKey) sourceName;
+
+  @override
+  State<_DownloadSelectionDialog> createState() =>
+      _DownloadSelectionDialogState();
+}
+
+class _DownloadSelectionDialogState extends State<_DownloadSelectionDialog> {
+  late final Set<String> _selected = {
+    for (final entry in widget.entries) entry.taskKey,
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final allSelected = _selected.length == widget.entries.length;
+    return AlertDialog(
+      title: const Text('选择要下载的文件'),
+      content: SizedBox(
+        width: 560,
+        height: MediaQuery.sizeOf(context).height * 0.62,
+        child: Column(
+          children: [
+            Row(
+              children: [
+                Text('已选 ${_selected.length} / ${widget.entries.length}'),
+                const Spacer(),
+                TextButton(
+                  onPressed: () => setState(() {
+                    if (allSelected) {
+                      _selected.clear();
+                    } else {
+                      _selected
+                        ..clear()
+                        ..addAll(widget.entries.map((entry) => entry.taskKey));
+                    }
+                  }),
+                  child: Text(allSelected ? '全不选' : '全选'),
+                ),
+              ],
+            ),
+            const Align(
+              alignment: Alignment.centerLeft,
+              child: Padding(
+                padding: EdgeInsets.only(bottom: 8),
+                child: Text('作品详情数据会一并保留；不包含推荐作品。HLS 音轨会缓存到应用内，暂不支持导出为独立媒体文件。'),
+              ),
+            ),
+            Expanded(
+              child: ListView.builder(
+                itemCount: widget.entries.length,
+                itemBuilder: (context, index) {
+                  final entry = widget.entries[index];
+                  final fileName = entry.relativePath.split('/').last;
+                  final relativeDirectory = entry.relativePath
+                      .split('/')
+                      .skip(2)
+                      .take(
+                        entry.relativePath.split('/').length > 3
+                            ? entry.relativePath.split('/').length - 3
+                            : 0,
+                      )
+                      .join('/');
+                  final sourceLabel = widget.sourceName(entry.source.sourceKey);
+                  return CheckboxListTile(
+                    key: ValueKey('download-select-${entry.taskKey}'),
+                    dense: true,
+                    value: _selected.contains(entry.taskKey),
+                    controlAffinity: ListTileControlAffinity.leading,
+                    title: Text(
+                      fileName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(
+                      '${entry.usesHlsCache ? 'HLS 缓存 · ' : ''}'
+                      '$sourceLabel · ${entry.source.rj}'
+                      '${relativeDirectory.isEmpty ? '' : ' · $relativeDirectory'}',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    onChanged: (selected) => setState(() {
+                      if (selected == true) {
+                        _selected.add(entry.taskKey);
+                      } else {
+                        _selected.remove(entry.taskKey);
+                      }
+                    }),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton.icon(
+          onPressed: _selected.isEmpty
+              ? null
+              : () => Navigator.pop(context, Set<String>.of(_selected)),
+          icon: const Icon(Icons.download_outlined),
+          label: Text('加入队列（${_selected.length}）'),
+        ),
+      ],
+    );
+  }
 }
 
 String? _earaMediaUrl(String? value) {
@@ -85,6 +259,7 @@ String? _lowQualityStreamUrl(TrackNode track) {
 List<AudioTrack> audioTracksForSource(
   SourceWork source, {
   String playbackQuality = 'quality',
+  String? workTitle,
 }) {
   final tracks = <AudioTrack>[];
   final orderedTracks = [...source.tracks]
@@ -100,6 +275,10 @@ List<AudioTrack> audioTracksForSource(
       playbackQuality: playbackQuality,
     );
     if (url == null) continue;
+    final subtitleAttachments = _subtitleAttachmentsForTrack(
+      item,
+      source.tracks,
+    );
     tracks.add(
       AudioTrack(
         rj: source.rj,
@@ -108,66 +287,183 @@ List<AudioTrack> audioTracksForSource(
         trackKey: item.trackKey,
         title: item.title,
         album: source.title,
+        workTitle: workTitle ?? source.title,
         artworkUrl: source.coverUrl,
         uri: url,
-        lyrics: source.sourceKey == 'asmr-one' ? _lyricsFromTrack(item) : null,
-        lyricsUrl: source.sourceKey == 'asmr-one'
-            ? _subtitleForTrack(item, source.tracks)
-            : null,
+        lyrics: _lyricsFromTrack(item),
+        lyricsUrl: subtitleAttachments.isEmpty
+            ? null
+            : subtitleAttachments.first.url,
+        subtitleAttachments: subtitleAttachments,
       ),
     );
   }
   return tracks;
 }
 
-String? _subtitleForTrack(TrackNode audio, List<TrackNode> tracks) {
-  final audioPath = _trackPath(audio);
-  if (audioPath == null) return null;
-  final audioBase = _withoutExtension(audioPath.split('/').last);
-  final subtitles = tracks.where((candidate) {
-    final path = _trackPath(candidate);
-    final mime = (candidate.mimeType ?? candidate.type)
-        .split(';')
-        .first
-        .trim()
-        .toLowerCase();
-    return candidate.parentKey == audio.parentKey &&
-        ((path != null &&
-                const ['.lrc', '.vtt', '.srt', '.txt'].any(path.endsWith)) ||
-            const {
-              'text/vtt',
-              'application/x-subrip',
-              'text/srt',
-            }.contains(mime));
-  }).toList();
-  final exact = subtitles.where((candidate) {
-    final path = _trackPath(candidate)!;
-    return _withoutExtension(path.split('/').last) == audioBase;
-  }).toList();
-  if (exact.length == 1) {
-    return exact.single.streamUrl ?? exact.single.downloadUrl;
+List<SubtitleAttachment> _subtitleAttachmentsForTrack(
+  TrackNode audio,
+  List<TrackNode> tracks,
+) {
+  final audioBase = _audioBaseName(_trackPath(audio));
+  final siblings = tracks.where(
+    (candidate) => candidate.parentKey == audio.parentKey,
+  );
+  final subtitles = siblings.where(_isSubtitleTrack).toList();
+  var matches = audioBase == null
+      ? const <TrackNode>[]
+      : subtitles
+            .where(
+              (candidate) =>
+                  _subtitleBaseName(_trackPath(candidate)) == audioBase,
+            )
+            .toList();
+  if (matches.isEmpty) {
+    final siblingAudios = siblings.where(
+      (candidate) => classifyMedia(candidate) == MediaKind.audio,
+    );
+    final unambiguous = subtitles.where(_hasSubtitleFormatHint).toList();
+    if (siblingAudios.length == 1 && unambiguous.length == 1) {
+      matches = unambiguous;
+    }
   }
 
-  final siblingAudios = tracks.where(
-    (candidate) =>
-        candidate.parentKey == audio.parentKey &&
-        classifyMedia(candidate) == MediaKind.audio,
-  );
-  if (siblingAudios.length == 1 && subtitles.length == 1) {
-    return subtitles.single.streamUrl ?? subtitles.single.downloadUrl;
+  final result = <SubtitleAttachment>[];
+  for (final candidate in matches) {
+    final url = candidate.streamUrl ?? candidate.downloadUrl;
+    if (url == null || url.trim().isEmpty) continue;
+    result.add(SubtitleAttachment(title: candidate.title, url: url));
+  }
+  result.sort((first, second) {
+    final firstPriority = _subtitlePriority(first.title);
+    final secondPriority = _subtitlePriority(second.title);
+    final byPriority = firstPriority.compareTo(secondPriority);
+    if (byPriority != 0) return byPriority;
+    return first.title.toLowerCase().compareTo(second.title.toLowerCase());
+  });
+  return List.unmodifiable(result);
+}
+
+bool _isSubtitleTrack(TrackNode track) {
+  final path = _trackPath(track) ?? '';
+  if (_subtitleExtension(path) != null) return true;
+  final mime = (track.mimeType ?? track.type)
+      .split(';')
+      .first
+      .trim()
+      .toLowerCase();
+  return mime == 'text/plain' ||
+      const {
+        'text/vtt',
+        'application/x-subrip',
+        'application/srt',
+        'text/srt',
+        'text/x-lrc',
+        'application/x-lrc',
+        'text/x-ass',
+        'text/x-ssa',
+        'application/ttml+xml',
+      }.contains(mime);
+}
+
+bool _hasSubtitleFormatHint(TrackNode track) {
+  if (_subtitleExtension(_trackPath(track) ?? '') != null) return true;
+  final mime = (track.mimeType ?? track.type)
+      .split(';')
+      .first
+      .trim()
+      .toLowerCase();
+  return mime != 'text/plain' && _isSubtitleTrack(track);
+}
+
+String? _subtitleExtension(String path) {
+  final lower = path.toLowerCase();
+  for (final extension in const [
+    '.lrc',
+    '.vtt',
+    '.srt',
+    '.ass',
+    '.ssa',
+    '.sbv',
+    '.sub',
+    '.txt',
+  ]) {
+    if (lower.endsWith(extension)) return extension;
   }
   return null;
 }
 
+String? _audioBaseName(String? path) {
+  if (path == null || path.isEmpty) return null;
+  final base = _withoutExtension(path);
+  return base.isEmpty ? null : base;
+}
+
+String? _subtitleBaseName(String? path) {
+  if (path == null || path.isEmpty) return null;
+  var base = path;
+  final extension = _subtitleExtension(base);
+  if (extension != null) {
+    base = base.substring(0, base.length - extension.length);
+  }
+  base = base.replaceFirst(
+    RegExp(r'\.(?:ja|jp|jpn|en|eng|zh|zh-cn|zh-tw|chs|cht|ko|kor)$'),
+    '',
+  );
+  final audioExtension = _lastExtension(base);
+  if (audioExtension != null && _audioExtensions.contains(audioExtension)) {
+    base = base.substring(0, base.length - audioExtension.length);
+  }
+  return base.isEmpty ? null : base;
+}
+
+const _audioExtensions = {
+  '.mp3',
+  '.m4a',
+  '.aac',
+  '.flac',
+  '.wav',
+  '.opus',
+  '.ogg',
+  '.wma',
+};
+
+int _subtitlePriority(String title) {
+  final extension = _subtitleExtension(title.toLowerCase());
+  return switch (extension) {
+    '.lrc' => 0,
+    '.vtt' => 1,
+    '.srt' => 2,
+    '.ass' || '.ssa' => 3,
+    '.sbv' || '.sub' => 4,
+    '.txt' => 5,
+    _ => 6,
+  };
+}
+
+String? _lastExtension(String path) {
+  final dot = path.lastIndexOf('.');
+  return dot < 0 ? null : path.substring(dot).toLowerCase();
+}
+
 String? _trackPath(TrackNode track) {
   final title = track.title.replaceAll('\\', '/').trim();
-  if (title.isNotEmpty && title.split('/').last.contains('.')) {
-    return title.toLowerCase();
+  if (title.isNotEmpty) {
+    return _decodeFilename(title.split('/').last);
   }
   final uri = Uri.tryParse(track.streamUrl ?? track.downloadUrl ?? '');
-  final urlPath = uri?.path;
-  if (urlPath != null && urlPath.isNotEmpty) return urlPath.toLowerCase();
-  return title.isEmpty ? null : title.toLowerCase();
+  if (uri == null || uri.pathSegments.isEmpty) return null;
+  return uri.pathSegments.last.toLowerCase();
+}
+
+String _decodeFilename(String value) {
+  try {
+    return Uri.decodeComponent(value).toLowerCase();
+  } on FormatException {
+    return value.toLowerCase();
+  } on ArgumentError {
+    return value.toLowerCase();
+  }
 }
 
 String _withoutExtension(String path) {
@@ -206,10 +502,13 @@ class WorkDetailScreen extends StatefulWidget {
     this.playback,
     this.initialSourceKey,
     this.onLoadSourceTracks,
+    this.onLoadSimilarWorks,
+    this.onFindAsmrOneWorkByRj,
     this.mediaHeaders,
     this.account,
     this.favoriteSourceKey,
     this.developerLogs,
+    this.translationService,
   });
 
   final Work work;
@@ -218,10 +517,13 @@ class WorkDetailScreen extends StatefulWidget {
   final PlaybackController? playback;
   final String? initialSourceKey;
   final Future<SourceWork> Function(SourceWork source)? onLoadSourceTracks;
+  final Future<List<SourceWork>> Function(Work work)? onLoadSimilarWorks;
+  final Future<SourceWork?> Function(String rj)? onFindAsmrOneWorkByRj;
   final MediaHeadersLoader? mediaHeaders;
   final AsmrOneAccountController? account;
   final String? favoriteSourceKey;
   final DeveloperLogService? developerLogs;
+  final TranslationService? translationService;
 
   @override
   State<WorkDetailScreen> createState() => _WorkDetailScreenState();
@@ -237,12 +539,31 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
   late Work _work = widget.work;
   bool _showSimilarWorks = true;
   bool _loadingInitialTracks = false;
+  bool _resolvingAsmrOneSource = false;
   String? _initialTracksError;
   bool _similarLoading = false;
   String? _similarError;
   String? _loadedSimilarItemId;
   int _similarRequestGeneration = 0;
   List<SourceWork> _similarWorks = const [];
+  final Map<String, TrackTreeModel> _trackModels = {};
+  final Set<String> _crossSourceLookupsInFlight = {};
+  final Map<String, String> _pageTranslations = {};
+  bool _translatingPage = false;
+  bool _showOriginalTitle = false;
+
+  void _recordFailure(String operation, Object error) {
+    final logs = widget.developerLogs;
+    if (logs == null) return;
+    unawaited(
+      logs
+          .record(
+            '$operation 失败 errorType=${error.runtimeType} rj=${widget.work.rj}',
+            level: DeveloperLogLevel.warning,
+          )
+          .catchError((_) {}),
+    );
+  }
 
   @override
   void initState() {
@@ -267,15 +588,17 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
     if (oldWidget.account != widget.account) {
       oldWidget.account?.removeListener(_onAccountChanged);
       widget.account?.addListener(_onAccountChanged);
-      _loadedSimilarItemId = null;
-      _similarWorks = const [];
-      _similarError = null;
+      _invalidateSimilarRequest();
+      _loadSimilarWorksIfNeeded();
+    } else if (oldWidget.onLoadSimilarWorks != widget.onLoadSimilarWorks) {
+      _invalidateSimilarRequest();
       _loadSimilarWorksIfNeeded();
     } else if (oldWidget.work.rj != widget.work.rj) {
       _work = widget.work;
-      _loadedSimilarItemId = null;
-      _similarWorks = const [];
-      _similarError = null;
+      _trackModels.clear();
+      _pageTranslations.clear();
+      _showOriginalTitle = false;
+      _invalidateSimilarRequest();
       _loadSimilarWorksIfNeeded();
     }
   }
@@ -286,7 +609,119 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
     super.dispose();
   }
 
-  void _onAccountChanged() => _loadSimilarWorksIfNeeded();
+  void _onAccountChanged() {
+    _invalidateSimilarRequest();
+    _loadSimilarWorksIfNeeded();
+  }
+
+  void _invalidateSimilarRequest() {
+    _similarRequestGeneration++;
+    _similarLoading = false;
+    _loadedSimilarItemId = null;
+    _similarWorks = const [];
+    _similarError = null;
+  }
+
+  TranslationService? _translationServiceFor(BuildContext context) =>
+      widget.translationService ?? TranslationServiceScope.maybeOf(context);
+
+  bool _isJapaneseWorkTitle(String title, {SourceWork? work}) {
+    if (containsJapaneseText(title)) return true;
+    if (work == null) return false;
+    return WorkCardMetadata.fromSourceWork(work).currentLanguageLabel == '日语';
+  }
+
+  String _displayTranslated(String text) => _pageTranslations[text] ?? text;
+
+  String _displayWorkTitle(String title) =>
+      _showOriginalTitle ? title : _displayTranslated(title);
+
+  Future<String> _translatedTrackTitle(
+    TranslationService service,
+    String title,
+  ) async {
+    final normalized = title.replaceAll('\\', '/');
+    final slash = normalized.lastIndexOf('/');
+    final parent = slash < 0 ? '' : normalized.substring(0, slash + 1);
+    final name = slash < 0 ? normalized : normalized.substring(slash + 1);
+    return '$parent${await service.translateFileName(name, sourceLanguage: 'ja')}';
+  }
+
+  Future<void> _translateVisiblePage() async {
+    final service = _translationServiceFor(context);
+    if (service == null || _translatingPage) return;
+    final requests = <String, Future<String>>{};
+    if (_isJapaneseWorkTitle(_work.title, work: _heroSource())) {
+      requests[_work.title] = service.translate(
+        _work.title,
+        sourceLanguage: 'ja',
+      );
+    }
+    for (final source in _work.sourceWorks) {
+      for (final track in source.tracks) {
+        if (containsJapaneseText(track.title)) {
+          requests[track.title] = _translatedTrackTitle(service, track.title);
+        }
+      }
+    }
+    for (final similar in _similarWorks) {
+      if (_isJapaneseWorkTitle(similar.title, work: similar)) {
+        requests[similar.title] = service.translate(
+          similar.title,
+          sourceLanguage: 'ja',
+        );
+      }
+    }
+    if (requests.isEmpty) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('当前页面没有可翻译的日文内容')));
+      return;
+    }
+
+    setState(() {
+      _translatingPage = true;
+      _showOriginalTitle = false;
+    });
+    final translated = <String, String>{};
+    var failures = 0;
+    for (final entry in requests.entries) {
+      try {
+        translated[entry.key] = await entry.value;
+      } catch (_) {
+        failures++;
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _pageTranslations.addAll(translated);
+      _translatingPage = false;
+    });
+    if (failures > 0) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('$failures 项内容翻译失败，可检查翻译服务设置后重试')));
+    }
+  }
+
+  void _undoPageTranslation() {
+    setState(() {
+      _pageTranslations.clear();
+      _showOriginalTitle = false;
+    });
+  }
+
+  void _togglePageTranslation() {
+    if (_pageTranslations.isNotEmpty) {
+      _undoPageTranslation();
+    } else {
+      unawaited(_translateVisiblePage());
+    }
+  }
+
+  void _toggleOriginalTitle() {
+    if (!_pageTranslations.containsKey(_work.title)) return;
+    setState(() => _showOriginalTitle = !_showOriginalTitle);
+  }
 
   String? _similarSourceItemId() {
     for (final source in _work.sourceWorks) {
@@ -300,6 +735,10 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
   Future<void> _loadInitialSourceTracks() async {
     final sourceKey = widget.initialSourceKey;
     final loadTracks = widget.onLoadSourceTracks;
+    if (sourceKey == japaneseAsmrSourceKey) {
+      await _restoreCachedWorkState();
+      return;
+    }
     if (sourceKey == null || loadTracks == null || _loadingInitialTracks) {
       return;
     }
@@ -310,26 +749,150 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
         break;
       }
     }
-    if (source == null || source.tracks.isNotEmpty) return;
+    if (source == null) return;
+
+    if (source.tracks.isNotEmpty) {
+      unawaited(_restoreCachedWorkState());
+      return;
+    }
 
     setState(() {
       _loadingInitialTracks = true;
       _initialTracksError = null;
     });
+    unawaited(_restoreCachedWorkState());
     try {
       final detailed = await loadTracks(source);
       if (!mounted) return;
       setState(() {
         _work = _workWithSource(detailed);
+        _trackModels.remove(_sourceCacheKey(detailed));
         _loadingInitialTracks = false;
       });
-    } catch (_) {
+    } catch (error) {
+      _recordFailure('作品详情文件列表加载', error);
       if (!mounted) return;
       setState(() {
         _initialTracksError = '文件列表加载失败';
         _loadingInitialTracks = false;
       });
     }
+  }
+
+  Future<void> _restoreCachedWorkState() async {
+    final rj = _work.rj;
+    final repository = widget.repository;
+    try {
+      final cached = await repository.getWorkSummary(rj);
+      if (!mounted || _work.rj != rj) return;
+      if (cached != null) {
+        setState(() {
+          _work = _workWithCachedState(cached);
+          favorite = _work.isFavoriteForSource(widget.favoriteSourceKey);
+        });
+      }
+
+      await _resolveAsmrOneSource(rj);
+      if (!mounted || _work.rj != rj) return;
+
+      // Restore file lists for other sources without delaying the first frame
+      // or competing with the initial source's remote result.
+      final cachedTracks = <String, List<TrackNode>>{};
+      for (final source in _work.sourceWorks) {
+        if (source.tracks.isNotEmpty ||
+            (source.sourceKey == widget.initialSourceKey &&
+                source.sourceKey != japaneseAsmrSourceKey)) {
+          continue;
+        }
+        final tracks = await repository.getSourceTracks(
+          source.sourceKey,
+          source.sourceId,
+        );
+        if (!mounted || _work.rj != rj) return;
+        if (tracks.isNotEmpty) cachedTracks[_sourceCacheKey(source)] = tracks;
+      }
+      if (cachedTracks.isEmpty) return;
+      setState(() {
+        for (final source in _work.sourceWorks) {
+          final key = _sourceCacheKey(source);
+          final tracks = cachedTracks[key];
+          if (tracks == null || source.tracks.isNotEmpty) continue;
+          _work = _workWithSource(source.copyWith(tracks: tracks));
+          _trackModels.remove(key);
+        }
+      });
+    } catch (error) {
+      _recordFailure('作品本地状态恢复', error);
+    }
+  }
+
+  Future<void> _resolveAsmrOneSource(String rj) async {
+    final currentSourceKey = widget.initialSourceKey;
+    final resolver = widget.onFindAsmrOneWorkByRj;
+    if (currentSourceKey == null ||
+        currentSourceKey == 'asmr-one' ||
+        resolver == null ||
+        _work.sourceWorks.any(
+          (source) =>
+              source.sourceKey == 'asmr-one' &&
+              source.rj == rj &&
+              source.tracks.isNotEmpty,
+        ) ||
+        !_crossSourceLookupsInFlight.add(rj)) {
+      return;
+    }
+
+    if (mounted) setState(() => _resolvingAsmrOneSource = true);
+    try {
+      final linked = await resolver(rj);
+      if (!mounted || _work.rj != rj || linked == null) return;
+      if (linked.sourceKey != 'asmr-one' || linked.rj != rj) {
+        _recordFailure(
+          'ASMR.ONE 跨来源匹配结果校验',
+          const FormatException(
+            'Source or RJ does not match the requested work',
+          ),
+        );
+        return;
+      }
+      setState(() => _work = _workWithSource(linked));
+    } on Object catch (error) {
+      _recordFailure('ASMR.ONE 跨来源搜索', error);
+    } finally {
+      _crossSourceLookupsInFlight.remove(rj);
+      if (mounted && _work.rj == rj) {
+        setState(() => _resolvingAsmrOneSource = false);
+      }
+    }
+  }
+
+  Work _workWithCachedState(Work cached) {
+    final current = _work;
+    final currentSourceIds = {
+      for (final source in current.sourceWorks)
+        '${source.sourceKey}\u0000${source.sourceId}',
+    };
+    return Work(
+      rj: current.rj,
+      title: current.title,
+      sourceWorks: [
+        ...current.sourceWorks,
+        for (final source in cached.sourceWorks)
+          if (!currentSourceIds.contains(
+            '${source.sourceKey}\u0000${source.sourceId}',
+          ))
+            source,
+      ],
+      isFavorite: cached.isFavorite,
+      isCloudFavorite: cached.isCloudFavorite,
+      localFavoriteSources: cached.localFavoriteSources,
+      notes: cached.notes,
+      personalRating: cached.personalRating,
+      personalReview: cached.personalReview,
+      favoritedAt: cached.favoritedAt,
+      savedUpdatedAt: cached.savedUpdatedAt,
+      listeningState: cached.listeningState,
+    );
   }
 
   Work _workWithSource(SourceWork replacement) => Work(
@@ -342,6 +905,12 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
           replacement
         else
           source,
+      if (!_work.sourceWorks.any(
+        (source) =>
+            source.sourceKey == replacement.sourceKey &&
+            source.sourceId == replacement.sourceId,
+      ))
+        replacement,
     ],
     isFavorite: _work.isFavorite,
     isCloudFavorite: _work.isCloudFavorite,
@@ -354,37 +923,51 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
     listeningState: _work.listeningState,
   );
 
+  String _sourceCacheKey(SourceWork source) =>
+      '${source.sourceKey}|${source.sourceId}';
+
+  TrackTreeModel _trackModel(SourceWork source) => _trackModels.putIfAbsent(
+    _sourceCacheKey(source),
+    () => TrackTreeModel.fromSourceWork(source),
+  );
+
   void _loadSimilarWorksIfNeeded({bool retry = false}) {
+    final loadSimilarWorks = widget.onLoadSimilarWorks;
     final account = widget.account;
-    if (account == null) return;
-    final token = account.token;
-    final itemId = _similarSourceItemId();
+    final token = account?.token;
+    final itemId = loadSimilarWorks == null
+        ? _similarSourceItemId()
+        : _work.rj.trim();
+    final requestKey = loadSimilarWorks == null ? itemId : 'work:$itemId';
     if (!_showSimilarWorks ||
         itemId == null ||
-        token == null ||
-        token.isEmpty ||
+        (loadSimilarWorks == null &&
+            (account == null || token == null || token.isEmpty)) ||
         _similarLoading ||
-        (!retry && _loadedSimilarItemId == itemId)) {
+        (!retry && _loadedSimilarItemId == requestKey)) {
       return;
     }
 
     final requestGeneration = ++_similarRequestGeneration;
-    _loadedSimilarItemId = itemId;
+    _loadedSimilarItemId = requestKey;
     setState(() {
       _similarLoading = true;
       _similarError = null;
     });
     () async {
       try {
-        final page = await account.repository.listSimilarWorks(token, itemId);
+        final similarWorks = loadSimilarWorks == null
+            ? (await account!.repository.listSimilarWorks(token!, itemId)).items
+            : await loadSimilarWorks(_work);
         if (!mounted || requestGeneration != _similarRequestGeneration) return;
         setState(() {
-          _similarWorks = page.items
+          _similarWorks = similarWorks
               .where((work) => work.rj != widget.work.rj)
               .toList(growable: false);
           _similarLoading = false;
         });
-      } catch (_) {
+      } catch (error) {
+        _recordFailure('相似作品加载', error);
         if (!mounted || requestGeneration != _similarRequestGeneration) return;
         setState(() {
           _similarError = '相似作品暂时无法加载';
@@ -396,18 +979,16 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
 
   Future<void> _openSimilarWork(SourceWork source) async {
     final account = widget.account;
-    final token = account?.token;
-    if (account == null || token == null || token.isEmpty) return;
+    final navigationKey = 'similar:${source.sourceKey}:${source.sourceId}';
+    if (!DetailNavigationGate.shared.tryEnter(navigationKey)) return;
     try {
-      final tracks = await account.repository.getTracks(token, source.sourceId);
-      final detailed = await account.repository.getWork(
-        token,
-        source.sourceId,
-        tracks: tracks,
+      final work = Work(
+        rj: source.rj,
+        title: source.title,
+        sourceWorks: [source],
+        isFavorite: false,
       );
-      await widget.repository.upsertSourceWork(detailed);
-      final work = await widget.repository.getWork(detailed.rj);
-      if (!mounted || work == null) return;
+      if (!mounted) return;
       await Navigator.of(context).push(
         MaterialPageRoute<void>(
           settings: const RouteSettings(name: workDetailRouteName),
@@ -416,34 +997,41 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
             repository: widget.repository,
             onChanged: widget.onChanged,
             playback: widget.playback,
-            initialSourceKey: 'asmr-one',
-            onLoadSourceTracks: (source) async {
-              final token = account.token;
-              if (token == null || token.isEmpty) {
-                throw StateError('请先登录 ASMR.ONE');
-              }
-              final tracks = await account.repository.getTracks(
-                token,
-                source.sourceId,
-              );
-              final detailed = await account.repository.getWork(
-                token,
-                source.sourceId,
-                tracks: tracks,
-              );
-              await widget.repository.upsertSourceWork(detailed);
-              return detailed;
-            },
+            initialSourceKey: source.sourceKey,
+            onLoadSourceTracks:
+                widget.onLoadSourceTracks ??
+                (source.sourceKey != 'asmr-one'
+                    ? null
+                    : (source) async {
+                        final token = account?.token;
+                        if (account == null || token == null || token.isEmpty) {
+                          throw StateError('请先登录 ASMR.ONE');
+                        }
+                        final details = await Future.wait<Object>([
+                          account.repository.getTracks(token, source.sourceId),
+                          account.repository.getWork(token, source.sourceId),
+                        ]);
+                        final tracks = details[0] as List<TrackNode>;
+                        final metadata = details[1] as SourceWork;
+                        final detailed = metadata.copyWith(tracks: tracks);
+                        await widget.repository.upsertSourceWork(detailed);
+                        return detailed;
+                      }),
+            onLoadSimilarWorks: widget.onLoadSimilarWorks,
             mediaHeaders: widget.mediaHeaders,
             account: account,
-            favoriteSourceKey: 'asmr-one',
+            favoriteSourceKey: source.sourceKey,
+            developerLogs: widget.developerLogs,
           ),
         ),
       );
-    } catch (_) {
+    } catch (error) {
+      _recordFailure('打开相似作品', error);
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text('打开相似作品失败，请稍后重试')));
+    } finally {
+      DetailNavigationGate.shared.leave(navigationKey);
     }
   }
 
@@ -482,7 +1070,6 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
           ? await account.cloudPlaylistMembershipsFor(work.rj)
           : const <String>{};
       if (!mounted) return;
-
       const localFavoriteId = 'local';
       const officialFavouriteId = 'official-favourites';
       const favoriteTargetId = localFavoriteId;
@@ -619,9 +1206,181 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
       }
       await widget.onChanged();
     } catch (error) {
+      _recordFailure('更新收藏位置', error);
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('更新收藏位置失败：$error')));
+    }
+  }
+
+  Future<void> _toggleFavorite() async {
+    final next = !favorite;
+    try {
+      await _setFavorite(widget.work, next);
+      if (!mounted) return;
+      setState(() => favorite = next);
+      await widget.onChanged();
+    } catch (error) {
+      _recordFailure('收藏同步', error);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('收藏同步失败：$error')));
+    }
+  }
+
+  Future<void> _showSourcePage(BuildContext context, SourceWork source) async {
+    final pageUrl = source.pageUrl?.trim();
+    if (pageUrl == null || pageUrl.isEmpty) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('暂无网页地址')));
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('打开网页'),
+        content: SelectableText(pageUrl),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: pageUrl));
+              if (dialogContext.mounted) Navigator.of(dialogContext).pop();
+            },
+            child: const Text('复制地址'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showDownloadSelection(BuildContext context) async {
+    final files = _downloadableTracks();
+    if (files.isEmpty) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('当前详情页没有可下载的媒体文件')));
+      return;
+    }
+    final selected = await showDialog<Set<String>>(
+      context: context,
+      builder: (_) => _DownloadSelectionDialog(
+        entries: files,
+        sourceName: sourceDisplayName,
+      ),
+    );
+    if (selected == null || selected.isEmpty || !context.mounted) return;
+    final selectedFiles = files
+        .where((entry) => selected.contains(entry.taskKey))
+        .toList(growable: false);
+    var queued = 0;
+    Object? lastError;
+    for (final entry in selectedFiles) {
+      try {
+        await _enqueueDownload(context, entry);
+        queued++;
+      } on Object catch (error) {
+        lastError = error;
+      }
+    }
+    if (!context.mounted) return;
+    final message = lastError == null
+        ? '已加入下载/缓存队列：$queued 个文件'
+        : '已加入 $queued 个下载/缓存任务，另有 ${selectedFiles.length - queued} 个失败：$lastError';
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  List<_DownloadableTrack> _downloadableTracks() {
+    final entries = <_DownloadableTrack>[];
+    for (final source in _work.sourceWorks) {
+      for (final track in source.tracks) {
+        final rawUrl = track.downloadUrl ?? track.streamUrl;
+        if (rawUrl == null || rawUrl.trim().isEmpty) continue;
+        if (classifyMedia(track) == MediaKind.folder) continue;
+        final folders = _parentFolderTitles(source, track);
+        final fileName = _downloadFileName(track, Uri.tryParse(rawUrl));
+        entries.add(
+          _DownloadableTrack(
+            source: source,
+            track: track,
+            relativePath: mediaRelativePath(
+              sourceName: sourceDisplayName(source.sourceKey),
+              rj: source.rj,
+              parentFolders: folders,
+              fileName: fileName,
+            ),
+          ),
+        );
+      }
+    }
+    return entries;
+  }
+
+  List<String> _parentFolderTitles(SourceWork source, TrackNode track) {
+    final byKey = {for (final item in source.tracks) item.trackKey: item};
+    final result = <String>[];
+    final visited = <String>{};
+    var parentKey = track.parentKey;
+    while (parentKey != null && visited.add(parentKey)) {
+      final parent = byKey[parentKey];
+      if (parent == null) break;
+      final name = parent.title.trim();
+      if (name.isNotEmpty) result.add(name);
+      parentKey = parent.parentKey;
+    }
+    return result.reversed.toList(growable: false);
+  }
+
+  String _downloadFileName(TrackNode track, Uri? uri) {
+    var name = track.title.trim().replaceAll('\\', '/').split('/').last.trim();
+    if (name.isEmpty) {
+      name = uri?.pathSegments.isNotEmpty == true
+          ? uri!.pathSegments.last
+          : track.trackKey;
+    }
+    final urlLeaf = uri?.pathSegments.isNotEmpty == true
+        ? uri!.pathSegments.last
+        : '';
+    final urlDot = urlLeaf.lastIndexOf('.');
+    final urlExtension = urlDot > 0 ? urlLeaf.substring(urlDot) : '';
+    if (urlExtension.isNotEmpty && !name.contains('.')) {
+      name = '$name$urlExtension';
+    }
+    return name;
+  }
+
+  Future<void> _enqueueDownload(
+    BuildContext context,
+    _DownloadableTrack entry,
+  ) async {
+    final rawUrl = entry.track.downloadUrl ?? entry.track.streamUrl;
+    if (rawUrl == null || rawUrl.trim().isEmpty) {
+      throw const FormatException('没有可下载的文件地址');
+    }
+    final uri = Uri.parse(rawUrl);
+    final headers = await _headersFor(entry.source.sourceKey, uri);
+    await mediaDownloadService.enqueue(
+      mediaDownloadRequestForTrack(
+        source: entry.source,
+        track: entry.track,
+        work: _work,
+        relativePath: entry.relativePath,
+        headers: headers,
+      ),
+    );
+    final logs = widget.developerLogs;
+    if (logs != null) {
+      unawaited(
+        logs
+            .record(
+              '媒体下载已排队 source=${entry.source.sourceKey} '
+              'track=${entry.track.trackKey}',
+            )
+            .catchError((_) {}),
+      );
     }
   }
 
@@ -636,48 +1395,481 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
     );
   }
 
-  Widget _buildPage(BuildContext context, double playerInset) => Scaffold(
-    appBar: AppBar(
-      title: Text(widget.work.rj),
-      actions: [
-        IconButton(
-          key: ValueKey('favorite-${widget.work.rj}'),
-          icon: Icon(favorite ? Icons.bookmark : Icons.bookmark_border),
-          tooltip: favorite ? '取消收藏' : '加入收藏',
-          onPressed: () async {
-            final next = !favorite;
-            try {
-              await _setFavorite(widget.work, next);
-              if (!mounted) return;
-              setState(() => favorite = next);
-              await widget.onChanged();
-            } catch (error) {
-              if (!mounted) return;
-              ScaffoldMessenger.of(context)
-                  .showSnackBar(SnackBar(content: Text('收藏同步失败：$error')));
-            }
-          },
-          onLongPress: () => _manageFavoriteTargets(widget.work),
+  SourceWork? _heroSource() {
+    final visibleSources = _visibleSourceWorks;
+    final preferred = widget.initialSourceKey;
+    if (preferred != null) {
+      for (final source in visibleSources) {
+        if (source.sourceKey == preferred &&
+            (source.coverUrl?.trim().isNotEmpty ?? false)) {
+          return source;
+        }
+      }
+    }
+    for (final source in visibleSources) {
+      if (source.coverUrl?.trim().isNotEmpty ?? false) return source;
+    }
+    return visibleSources.isEmpty ? null : visibleSources.first;
+  }
+
+  List<SourceWork> get _visibleSourceWorks {
+    final preferred = widget.initialSourceKey;
+    final currentSourceKey =
+        preferred != null &&
+            _work.sourceWorks.any((source) => source.sourceKey == preferred)
+        ? preferred
+        : _work.sourceWorks
+                  .where((source) => source.sourceKey != 'asmr-one')
+                  .firstOrNull
+                  ?.sourceKey ??
+              _work.sourceWorks.firstOrNull?.sourceKey;
+    return _work.sourceWorks
+        .where(
+          (source) =>
+              source.sourceKey == 'asmr-one' ||
+              source.sourceKey == currentSourceKey,
+        )
+        .toList(growable: false);
+  }
+
+  Future<void> _openHeroCover(SourceWork source, String coverUrl) async {
+    final uri = Uri.tryParse(coverUrl);
+    if (uri == null || !uri.hasScheme || !uri.hasAuthority) return;
+    final headers = await _headersFor(source.sourceKey, uri);
+    if (!mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ImageViewerScreen(
+          track: TrackNode(
+            trackKey: 'work-cover',
+            parentKey: null,
+            title: _work.title,
+            type: 'image',
+            streamUrl: coverUrl,
+            sortOrder: 0,
+          ),
+          sourceKey: source.sourceKey,
+          headers: headers,
+          playback: widget.playback,
+          developerLogs: widget.developerLogs,
         ),
+      ),
+    );
+  }
+
+  Widget _detailHero(BuildContext context) {
+    final source = _heroSource();
+    final coverUrl = source?.coverUrl;
+    final colors = Theme.of(context).colorScheme;
+    final viewport = MediaQuery.sizeOf(context);
+    final compactViewport = viewport.height <= 700;
+    final coverHeight = math
+        .min(viewport.width * 0.94, viewport.height * 0.48)
+        .clamp(260.0, 420.0)
+        .toDouble();
+    final titleOverlap = compactViewport ? 58.0 : 78.0;
+    final pageColor = colors.surface;
+    return SizedBox(
+      height: coverHeight + titleOverlap,
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          SizedBox(
+            width: double.infinity,
+            height: coverHeight,
+            child: ClipRRect(
+              key: const ValueKey('work-detail-hero-cover'),
+              borderRadius: BorderRadius.zero,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  coverUrl == null || coverUrl.trim().isEmpty
+                      ? _coverFallback(colors, expanded: true)
+                      : InkWell(
+                          onTap: source == null
+                              ? null
+                              : () => _openHeroCover(source, coverUrl),
+                          child: CachedCoverImage(
+                            url: coverUrl,
+                            sourceKey: source?.sourceKey,
+                            decodeWidth: 768,
+                          ),
+                        ),
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [
+                              Colors.black.withValues(alpha: 0.38),
+                              Colors.transparent,
+                              pageColor.withValues(alpha: 0.04),
+                              pageColor.withValues(alpha: 0.88),
+                            ],
+                            stops: const [0, 0.28, 0.64, 1],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Positioned(
+            left: 16,
+            right: 16,
+            bottom: 8,
+            child: DecoratedBox(
+              key: const ValueKey('work-detail-hero-title-surface'),
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    pageColor.withValues(alpha: 0),
+                    pageColor.withValues(alpha: 0.94),
+                  ],
+                ),
+                boxShadow: const [
+                  BoxShadow(color: Colors.transparent, blurRadius: 0),
+                ],
+              ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(4, 18, 4, 10),
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onLongPress: _toggleOriginalTitle,
+                  child: Text(
+                    key: const ValueKey('work-detail-hero-title'),
+                    _displayWorkTitle(_work.title),
+                    style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                      color: colors.onSurface,
+                      fontWeight: FontWeight.w700,
+                      height: 1.14,
+                      shadows: [
+                        Shadow(
+                          color: colors.surface.withValues(alpha: 0.82),
+                          blurRadius: 8,
+                          offset: const Offset(0, 2),
+                        ),
+                      ],
+                    ),
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPage(BuildContext context, double playerInset) => Scaffold(
+    extendBodyBehindAppBar: true,
+    backgroundColor: Theme.of(context).colorScheme.surface,
+    appBar: AppBar(
+      backgroundColor: Colors.transparent,
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      leading: IconButton(
+        tooltip: '返回',
+        icon: const Icon(Icons.arrow_back),
+        style: IconButton.styleFrom(
+          foregroundColor: Colors.white,
+          backgroundColor: Colors.black.withValues(alpha: 0.34),
+        ),
+        onPressed: () => Navigator.of(context).maybePop(),
+      ),
+      actions: [
+        GestureDetector(
+          key: ValueKey('favorite-${widget.work.rj}'),
+          behavior: HitTestBehavior.opaque,
+          onTap: _toggleFavorite,
+          onLongPress: () => _manageFavoriteTargets(widget.work),
+          child: SizedBox(
+            width: 48,
+            height: 48,
+            child: Center(
+              child: DecoratedBox(
+                key: const ValueKey('work-detail-favorite-scrim'),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.34),
+                  shape: BoxShape.circle,
+                ),
+                child: SizedBox.square(
+                  dimension: 40,
+                  child: Icon(
+                    favorite ? Icons.bookmark : Icons.bookmark_border,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        IconButton(
+          key: const ValueKey('work-detail-translate-page-button'),
+          tooltip: _pageTranslations.isEmpty ? '翻译本页' : '撤销翻译',
+          icon: _translatingPage
+              ? const SizedBox.square(
+                  dimension: 20,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
+                  ),
+                )
+              : Icon(
+                  _pageTranslations.isEmpty
+                      ? Icons.g_translate_rounded
+                      : Icons.translate,
+                ),
+          style: IconButton.styleFrom(
+            foregroundColor: Colors.white,
+            backgroundColor: Colors.black.withValues(alpha: 0.34),
+          ),
+          onPressed: _translatingPage ? null : _togglePageTranslation,
+        ),
+        const SizedBox(width: 8),
       ],
     ),
     body: ListView(
       padding: EdgeInsets.fromLTRB(
-        16,
-        12,
-        16,
+        0,
+        0,
+        0,
         28 + playerInset + MediaQuery.paddingOf(context).bottom,
       ),
       children: [
-        Text(_work.title, style: Theme.of(context).textTheme.headlineSmall),
-        const SizedBox(height: 18),
-        Text('来源与文件', style: Theme.of(context).textTheme.titleMedium),
+        _detailHero(context),
+        if (_heroSource() case final source?) ...[
+          _detailInfoSection(context, source),
+          const SizedBox(height: 12),
+          _detailActionBar(context, source),
+        ],
+        const SizedBox(height: 20),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Text('来源与文件', style: Theme.of(context).textTheme.titleMedium),
+        ),
         const SizedBox(height: 8),
-        for (final source in _work.sourceWorks) _sourceSection(context, source),
-        if (_showSimilarWorks) _similarWorksSection(context),
+        if (_resolvingAsmrOneSource)
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: LinearProgressIndicator(minHeight: 2),
+          ),
+        for (final source in _visibleSourceWorks)
+          _sourceSection(context, source),
+        if (_showSimilarWorks &&
+            (widget.onLoadSimilarWorks != null ||
+                _similarSourceItemId() != null))
+          _similarWorksSection(context),
       ],
     ),
   );
+
+  Widget _detailInfoSection(BuildContext context, SourceWork source) {
+    final colors = Theme.of(context).colorScheme;
+    final metadata = WorkCardMetadata.fromSourceWork(source);
+    final circle = metadata.circleNames.isEmpty
+        ? metadata.valueFor(CardTagCategory.circle)
+        : metadata.circleNames.join('、');
+    final rawVoices = metadata.voiceActors.isEmpty
+        ? metadata.valueFor(CardTagCategory.voiceActors)
+        : metadata.voiceActors.join('、');
+    final voices = rawVoices
+        ?.split(RegExp(r'[,;|/，、；]+'))
+        .map((name) => name.trim())
+        .where((name) => name.isNotEmpty)
+        .toSet()
+        .join('、');
+    final tags = source.tags
+        .map((tag) => tag.trim())
+        .where((tag) => tag.isNotEmpty)
+        .toList(growable: false);
+
+    return Container(
+      key: const ValueKey('work-detail-info-section'),
+      color: colors.surface,
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Text(
+                source.rj.isEmpty ? _work.rj : source.rj,
+                style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                  color: colors.primary,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              if (circle != null && circle.isNotEmpty) ...[
+                const SizedBox(width: 14),
+                Container(width: 1, height: 24, color: colors.outlineVariant),
+                const SizedBox(width: 14),
+                Icon(
+                  Icons.storefront_outlined,
+                  size: 23,
+                  color: colors.onSurfaceVariant,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    circle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleMedium
+                        ?.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          if (voices != null && voices.isNotEmpty) ...[
+            const SizedBox(height: 18),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(
+                  Icons.badge_outlined,
+                  size: 24,
+                  color: colors.onSurfaceVariant,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    voices,
+                    style: Theme.of(context).textTheme.titleMedium
+                        ?.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
+            ),
+          ],
+          if (tags.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  const Icon(Icons.sell_outlined, size: 23),
+                  const SizedBox(width: 10),
+                  for (var index = 0; index < tags.length; index++) ...[
+                    if (index > 0) const SizedBox(width: 18),
+                    Text(
+                      '#${tags[index]}',
+                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                        color: colors.onSurfaceVariant,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _detailActionBar(BuildContext context, SourceWork source) {
+    final colors = Theme.of(context).colorScheme;
+    final background = colors.surfaceContainerHighest.withValues(alpha: 0.72);
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: DecoratedBox(
+        key: const ValueKey('work-detail-action-bar'),
+        decoration: BoxDecoration(
+          color: background,
+          borderRadius: BorderRadius.circular(24),
+          border: Border.all(
+            color: colors.outlineVariant.withValues(alpha: 0.55),
+          ),
+        ),
+        child: SizedBox(
+          height: 58,
+          child: Row(
+            children: [
+              Expanded(
+                child: _detailAction(
+                  context,
+                  icon: Icons.download_outlined,
+                  label: '下载',
+                  onTap: () => _showDownloadSelection(context),
+                ),
+              ),
+              Expanded(
+                child: _detailAction(
+                  context,
+                  icon: favorite ? Icons.bookmark : Icons.bookmark_border,
+                  label: '保存',
+                  onTap: _toggleFavorite,
+                ),
+              ),
+              Expanded(
+                child: _detailAction(
+                  context,
+                  icon: Icons.open_in_new,
+                  label: '打开网页',
+                  accent: true,
+                  onTap: () => _showSourcePage(context, source),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _detailAction(
+    BuildContext context, {
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+    bool accent = false,
+  }) {
+    final colors = Theme.of(context).colorScheme;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(20),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 25,
+                color: accent ? colors.primary : colors.onSurfaceVariant,
+              ),
+              const SizedBox(width: 7),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    color: accent ? colors.primary : colors.onSurfaceVariant,
+                    fontWeight: accent ? FontWeight.w600 : FontWeight.w500,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   Widget _similarWorksSection(BuildContext context) {
     final settings = AppSettingsScope.maybeOf(context)?.settings;
@@ -700,13 +1892,10 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
           );
         })
         .toList(growable: false);
-    final itemId = _similarSourceItemId();
     final hasAccount = widget.account?.token?.isNotEmpty ?? false;
-    final message = itemId == null
-        ? '此作品没有 ASMR.ONE 编号，无法查询相似作品'
-        : hasAccount
-        ? null
-        : '登录 ASMR.ONE 账户后可查看相似作品';
+    final message = widget.onLoadSimilarWorks == null && !hasAccount
+        ? '登录 ASMR.ONE 账户后可查看相似作品'
+        : null;
 
     return Padding(
       padding: const EdgeInsets.only(top: 18),
@@ -764,7 +1953,7 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
                           ),
                         ),
                   title: Text(
-                    similar.title,
+                    _displayTranslated(similar.title),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -779,52 +1968,99 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
   }
 
   Widget _sourceSection(BuildContext context, SourceWork source) {
+    final isJapaneseAsmr = source.sourceKey == japaneseAsmrSourceKey;
+    final website = isJapaneseAsmr ? Uri.tryParse(source.pageUrl ?? '') : null;
+    final sourceMetadata = isJapaneseAsmr
+        ? _sourceMetadata(source)
+        : const <String, dynamic>{};
+    final description = _metadataText(sourceMetadata, 'description');
+    final descriptionImages = _metadataStrings(
+      sourceMetadata,
+      'descriptionImages',
+    );
     final sourceDuration = source.duration ?? _audioDuration(source);
-    final roots = _children(source, null);
+    final trackModel = _trackModel(source);
+    final roots = trackModel.childrenOf(null);
     final colors = Theme.of(context).colorScheme;
-    final coverUri = Uri.tryParse(source.coverUrl ?? '');
     final metadata = WorkCardMetadata.fromSourceWork(source);
     final releaseDate = metadata.valueFor(CardTagCategory.releaseDate);
     final circle = metadata.valueFor(CardTagCategory.circle);
     final voices = metadata.valueFor(CardTagCategory.voiceActors);
-    final initialExpansionPath = _initialExpansionPath(context, source);
+    final sourceLabel = sourceDisplayName(source.sourceKey);
+    final sourceDescription = sourceDisplayName(source.sourceKey);
+    final initialExpansionPath = _initialExpansionPath(
+      context,
+      source,
+      trackModel,
+    );
 
     return Card(
       margin: const EdgeInsets.only(bottom: 12),
       clipBehavior: Clip.antiAlias,
+      color: colors.surfaceContainerLow.withValues(alpha: 0.82),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(22),
+        side: BorderSide(color: colors.outlineVariant.withValues(alpha: 0.45)),
+      ),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+        padding: const EdgeInsets.fromLTRB(12, 12, 12, 10),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            Container(
+              key: ValueKey('work-detail-source-header-${source.sourceKey}'),
+              padding: const EdgeInsets.fromLTRB(4, 2, 2, 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      sourceLabel,
+                      style: Theme.of(context).textTheme.headlineSmall
+                          ?.copyWith(fontWeight: FontWeight.w500),
+                    ),
+                  ),
+                  if (sourceDescription != sourceLabel)
+                    Flexible(
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              sourceDescription,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.titleMedium
+                                  ?.copyWith(color: colors.onSurfaceVariant),
+                            ),
+                          ),
+                          Icon(Icons.arrow_drop_down, color: colors.primary),
+                        ],
+                      ),
+                    ),
+                  if (!isJapaneseAsmr)
+                    IconButton(
+                      key: ValueKey(
+                        'work-detail-source-refresh-${source.sourceKey}',
+                      ),
+                      tooltip: '刷新文件列表',
+                      visualDensity: VisualDensity.compact,
+                      onPressed:
+                          source.sourceKey == widget.initialSourceKey &&
+                              widget.onLoadSourceTracks != null
+                          ? _loadInitialSourceTracks
+                          : null,
+                      icon: const Icon(Icons.refresh_rounded),
+                    ),
+                ],
+              ),
+            ),
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (coverUri != null && coverUri.hasScheme)
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(8),
-                    child: SizedBox(
-                      width: 76,
-                      height: 76,
-                      child: CachedCoverImage(
-                        url: coverUri.toString(),
-                        sourceKey: source.sourceKey,
-                        decodeWidth: 256,
-                      ),
-                    ),
-                  )
-                else
-                  _coverFallback(colors),
-                const SizedBox(width: 12),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        sourceDisplayName(source.sourceKey),
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
-                      const SizedBox(height: 4),
                       Text('来源编号：${source.sourceId}'),
                       Text('RJ：${source.rj}'),
                       if (releaseDate != null) Text('日期：$releaseDate'),
@@ -851,6 +2087,11 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
                 ),
               ],
             ),
+            if (_loadingInitialTracks &&
+                source.sourceKey == widget.initialSourceKey) ...[
+              const SizedBox(height: 8),
+              const LinearProgressIndicator(minHeight: 2),
+            ],
             if (source.tags.isNotEmpty) ...[
               const SizedBox(height: 10),
               Wrap(
@@ -867,17 +2108,73 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
                 ],
               ),
             ],
+            if (description != null || descriptionImages.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Text('作品简介', style: Theme.of(context).textTheme.titleMedium),
+              if (description != null) ...[
+                const SizedBox(height: 4),
+                Text(description),
+              ],
+              for (var index = 0; index < descriptionImages.length; index++)
+                Padding(
+                  padding: const EdgeInsets.only(top: 12),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: CachedCoverImage(
+                      key: ValueKey(
+                        'work-detail-japanese-asmr-description-image-'
+                        '${source.sourceId}-$index',
+                      ),
+                      url: descriptionImages[index],
+                      sourceKey: japaneseAsmrSourceKey,
+                      fit: BoxFit.contain,
+                      decodeWidth: 1200,
+                      fallbackAspectRatio: 16 / 9,
+                    ),
+                  ),
+                ),
+            ],
             const Divider(height: 20),
-            if (roots.isEmpty &&
-                _loadingInitialTracks &&
+            if (isJapaneseAsmr)
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: TextButton.icon(
+                      onPressed: website == null || !website.hasAuthority
+                          ? null
+                          : () => openJapaneseAsmrPage(context, website),
+                      icon: const Icon(Icons.open_in_browser),
+                      label: const Text('在浏览器打开原站'),
+                    ),
+                  ),
+                  if (roots.isNotEmpty)
+                    _trackTree(
+                      context,
+                      source,
+                      trackModel,
+                      roots,
+                      initialExpansionPath,
+                    ),
+                ],
+              )
+            else if (roots.isNotEmpty)
+              _trackTree(
+                context,
+                source,
+                trackModel,
+                roots,
+                initialExpansionPath,
+              )
+            else if (_loadingInitialTracks &&
                 source.sourceKey == widget.initialSourceKey)
               const Padding(
                 key: ValueKey('work-detail-track-loading'),
                 padding: EdgeInsets.symmetric(vertical: 12),
                 child: Center(child: CircularProgressIndicator()),
               )
-            else if (roots.isEmpty &&
-                _initialTracksError != null &&
+            else if (_initialTracksError != null &&
                 source.sourceKey == widget.initialSourceKey)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 8),
@@ -891,20 +2188,47 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
                   ],
                 ),
               )
-            else if (roots.isEmpty)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 8),
-                child: Text('暂无文件列表'),
-              )
             else
-              _trackTree(context, source, null, roots, initialExpansionPath),
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 24),
+                child: Center(
+                  child: Column(
+                    children: [
+                      Icon(
+                        Icons.playlist_add_check_rounded,
+                        size: 54,
+                        color: colors.onSurfaceVariant.withValues(alpha: 0.72),
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        '$sourceDescription 暂未收录',
+                        style: Theme.of(context).textTheme.titleMedium
+                            ?.copyWith(color: colors.onSurfaceVariant),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '暂无文件列表',
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: colors.onSurfaceVariant.withValues(
+                            alpha: 0.72,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
           ],
         ),
       ),
     );
   }
 
-  Set<String> _initialExpansionPath(BuildContext context, SourceWork source) {
+  Set<String> _initialExpansionPath(
+    BuildContext context,
+    SourceWork source,
+    TrackTreeModel trackModel,
+  ) {
     final settings = AppSettingsScope.maybeOf(context)?.settings;
     if (settings == null ||
         (!settings.preferEffectsFolder &&
@@ -919,156 +2243,46 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
     if (path.isEmpty ||
         (!settings.preferEffectsFolder &&
             settings.preferredAudioType != 'all' &&
-            !_hasAudioType(source, path.last, settings.preferredAudioType)) ||
+            !trackModel.hasAudioType(path.last, settings.preferredAudioType)) ||
         (settings.preferEffectsFolder &&
-            !_hasEffectsFolder(source, path.last))) {
+            !trackModel.hasEffectsFolder(path.last))) {
       return const {};
     }
     return path.toSet();
   }
 
-  bool _hasEffectsFolder(SourceWork source, String folderKey) {
-    final byKey = {for (final track in source.tracks) track.trackKey: track};
-    final folder = byKey[folderKey];
-    if (folder == null || _looksLikeEffects(folder.title))
-      return folder != null;
-    final childrenByParent = <String?, List<TrackNode>>{};
-    for (final track in source.tracks) {
-      (childrenByParent[track.parentKey] ??= []).add(track);
-    }
-    final pending = [...?childrenByParent[folderKey]];
-    while (pending.isNotEmpty) {
-      final track = pending.removeLast();
-      final children = childrenByParent[track.trackKey];
-      if (children != null && children.isNotEmpty) {
-        pending.addAll(children);
-      } else if (classifyMedia(track) == MediaKind.audio &&
-          _looksLikeEffects(track.title)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  bool _looksLikeEffects(String value) {
-    final normalized = value.toLowerCase();
-    if (const ['効果音', '効果', '效果音', '效果', '音效'].any(normalized.contains)) {
-      return true;
-    }
-    return RegExp(
-      r'(^|[\s_\-./()[\]　])(sound[\s_-]*effects?|sfx|se)(?=$|[\s_\-./()[\]　])',
-    ).hasMatch(normalized);
-  }
-
-  bool _hasAudioType(SourceWork source, String folderKey, String audioType) {
-    final childrenByParent = <String?, List<TrackNode>>{};
-    for (final track in source.tracks) {
-      (childrenByParent[track.parentKey] ??= []).add(track);
-    }
-    final pending = [...?childrenByParent[folderKey]];
-    while (pending.isNotEmpty) {
-      final track = pending.removeLast();
-      final children = childrenByParent[track.trackKey];
-      if (children != null && children.isNotEmpty) {
-        pending.addAll(children);
-        continue;
-      }
-      if (classifyMedia(track) != MediaKind.audio) continue;
-      final uri = Uri.tryParse(track.streamUrl ?? track.downloadUrl ?? '');
-      final mediaPath = uri?.path.isNotEmpty == true ? uri!.path : track.title;
-      final dot = mediaPath.lastIndexOf('.');
-      if (dot >= 0 && mediaPath.substring(dot + 1).toLowerCase() == audioType) {
-        return true;
-      }
-      final mime = (track.mimeType ?? '').toLowerCase().split(';').first.trim();
-      if (switch (audioType) {
-        'mp3' => mime == 'audio/mpeg' || mime == 'audio/mp3',
-        'flac' => mime == 'audio/flac' || mime == 'audio/x-flac',
-        'wav' => const [
-          'audio/wav',
-          'audio/wave',
-          'audio/x-wav',
-        ].contains(mime),
-        'opus' => mime == 'audio/opus',
-        'm4a' => mime == 'audio/mp4' || mime == 'audio/x-m4a',
-        'aac' => mime == 'audio/aac' || mime == 'audio/aacp',
-        _ => false,
-      }) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  Widget _coverFallback(ColorScheme colors) => SizedBox(
-    width: 76,
-    height: 76,
-    child: DecoratedBox(
+  Widget _coverFallback(ColorScheme colors, {bool expanded = false}) {
+    final content = DecoratedBox(
       decoration: BoxDecoration(
         color: colors.surfaceContainerHighest,
         borderRadius: BorderRadius.circular(8),
       ),
-      child: Icon(Icons.headphones_rounded, color: colors.onSurfaceVariant),
-    ),
-  );
-
-  List<TrackNode> _children(SourceWork source, String? parentKey) =>
-      source.tracks.where((node) => node.parentKey == parentKey).toList()
-        ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
-
-  List<TrackNode> _descendants(SourceWork source, TrackNode parent) => source
-      .tracks
-      .where((node) => node.parentKey == parent.trackKey)
-      .toList(growable: false);
-
-  ({int audio, int video, int image, int documents, int bytes}) _folderSummary(
-    SourceWork source,
-    TrackNode folder,
-  ) {
-    var audio = 0, video = 0, image = 0, documents = 0, bytes = 0;
-    void visit(TrackNode node) {
-      final children = _descendants(source, node);
-      if (children.isNotEmpty) {
-        for (final child in children) {
-          visit(child);
-        }
-        return;
-      }
-      final kind = classifyMedia(node);
-      if (kind == MediaKind.audio) audio++;
-      if (kind == MediaKind.video) video++;
-      if (kind == MediaKind.image) image++;
-      if (isTextDocumentTrack(node)) documents++;
-      bytes += node.fileSizeBytes ?? 0;
-    }
-
-    for (final child in _descendants(source, folder)) {
-      visit(child);
-    }
-    return (
-      audio: audio,
-      video: video,
-      image: image,
-      documents: documents,
-      bytes: bytes,
+      child: Center(
+        child: Icon(Icons.headphones_rounded, color: colors.onSurfaceVariant),
+      ),
     );
+    if (expanded) return content;
+    return SizedBox(width: 64, height: 64, child: content);
   }
 
   Widget _trackTree(
     BuildContext context,
     SourceWork source,
-    String? parentKey,
+    TrackTreeModel trackModel,
     List<TrackNode> nodes,
-    Set<String> initialExpansionPath,
-  ) => Column(
+    Set<String> initialExpansionPath, [
+    int depth = 0,
+  ]) => Column(
     children: [
       for (final node in nodes)
         _trackNode(
           context,
           source,
+          trackModel,
           node,
-          _children(source, node.trackKey),
+          trackModel.childrenOf(node.trackKey),
           initialExpansionPath,
+          depth,
         ),
     ],
   );
@@ -1076,16 +2290,18 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
   Widget _trackNode(
     BuildContext context,
     SourceWork source,
+    TrackTreeModel trackModel,
     TrackNode track,
     List<TrackNode> children,
     Set<String> initialExpansionPath,
+    int depth,
   ) {
     final kind = classifyMedia(track);
     if (children.isEmpty && kind != MediaKind.folder) {
-      return _trackTile(context, source, track);
+      return _trackTile(context, source, track, depth);
     }
 
-    final summary = _folderSummary(source, track);
+    final summary = trackModel.summaryOf(track.trackKey);
     final parts = <String>[
       if (summary.audio > 0) '${summary.audio} 音频',
       if (summary.video > 0) '${summary.video} 视频',
@@ -1095,72 +2311,97 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
     if (parts.isEmpty) parts.add('${children.length} 个项目');
     if (summary.bytes > 0) parts.add(_formatFileSize(summary.bytes));
 
-    return ExpansionTile(
-      key: PageStorageKey<String>(
-        initialExpansionPath.contains(track.trackKey)
-            ? 'folder-${source.sourceKey}-${track.trackKey}-preference-$_expansionSession'
-            : 'folder-${source.sourceKey}-${track.trackKey}',
+    final initiallyExpanded = initialExpansionPath.contains(track.trackKey);
+    return _LazyTrackExpansion(
+      key: ValueKey('lazy-folder-${source.sourceKey}-${track.trackKey}'),
+      storageKey: 'lazy-folder-${source.sourceKey}-${track.trackKey}',
+      initiallyExpanded: initiallyExpanded,
+      builder: (context, hasBuiltChildren, onExpansionChanged) => ExpansionTile(
+        key: PageStorageKey<String>(
+          initiallyExpanded
+              ? 'folder-${source.sourceKey}-${track.trackKey}-preference-$_expansionSession'
+              : 'folder-${source.sourceKey}-${track.trackKey}',
+        ),
+        initiallyExpanded: initiallyExpanded,
+        onExpansionChanged: onExpansionChanged,
+        leading: _typeIcon(MediaKind.folder, Theme.of(context).colorScheme),
+        tilePadding: EdgeInsetsDirectional.only(
+          start: 8 + (depth.clamp(0, 4) * 8),
+          end: 6,
+          top: 2,
+          bottom: 2,
+        ),
+        childrenPadding: EdgeInsets.zero,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        collapsedShape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+        ),
+        backgroundColor: Theme.of(context).colorScheme.surfaceContainerLow,
+        collapsedBackgroundColor: Theme.of(context)
+            .colorScheme
+            .surfaceContainerLow,
+        dense: true,
+        visualDensity: const VisualDensity(horizontal: -2, vertical: -3),
+        title: Text(
+          trackModel.displayTitle(track),
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+        ),
+        subtitle: Text(
+          parts.join(' · '),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        children: children.isEmpty
+            ? const [ListTile(title: Text('空文件夹'))]
+            : hasBuiltChildren
+            ? [
+                _trackTree(
+                  context,
+                  source,
+                  trackModel,
+                  children,
+                  initialExpansionPath,
+                  depth + 1,
+                ),
+              ]
+            : const [],
       ),
-      initiallyExpanded: initialExpansionPath.contains(track.trackKey),
-      leading: _typeIcon(MediaKind.folder, Theme.of(context).colorScheme),
-      tilePadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
-      childrenPadding: const EdgeInsets.only(left: 16, right: 6),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-      collapsedShape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-      ),
-      backgroundColor: Theme.of(context).colorScheme.surfaceContainerLow,
-      collapsedBackgroundColor: Theme.of(context)
-          .colorScheme
-          .surfaceContainerLow,
-      title: Text(
-        track.title.isEmpty ? '文件夹' : track.title,
-        maxLines: null,
-        softWrap: true,
-      ),
-      subtitle: Text(
-        parts.join(' · '),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
-      children: children.isEmpty
-          ? const [ListTile(title: Text('空文件夹'))]
-          : [
-              _trackTree(
-                context,
-                source,
-                track.trackKey,
-                children,
-                initialExpansionPath,
-              ),
-            ],
     );
   }
 
-  Widget _trackTile(BuildContext context, SourceWork source, TrackNode track) {
+  Widget _trackTile(
+    BuildContext context,
+    SourceWork source,
+    TrackNode track, [
+    int depth = 0,
+  ]) {
     final kind = classifyMedia(track);
     final url = track.streamUrl ?? track.downloadUrl;
     final playbackQuality =
         AppSettingsScope.maybeOf(context)?.settings.playbackQuality ??
         'quality';
+    final playbackUrl = kind == MediaKind.audio
+        ? playbackUrlForTrack(
+            track,
+            sourceKey: source.sourceKey,
+            playbackQuality: playbackQuality,
+          )
+        : null;
     final canOpen = url != null;
     VoidCallback? action;
 
-    if (kind == MediaKind.audio && url != null && widget.playback != null) {
+    if (kind == MediaKind.audio &&
+        playbackUrl != null &&
+        widget.playback != null) {
       action = () async {
         final playable = audioTracksForSource(
           source,
           playbackQuality: playbackQuality,
+          workTitle: _work.title,
         );
         final index = playable.indexWhere(
-          (item) =>
-              item.trackKey == track.trackKey &&
-              item.uri ==
-                  playbackUrlForTrack(
-                    track,
-                    sourceKey: source.sourceKey,
-                    playbackQuality: playbackQuality,
-                  ),
+          (item) => item.trackKey == track.trackKey && item.uri == playbackUrl,
         );
         final logs = widget.developerLogs;
         if (logs != null) {
@@ -1197,6 +2438,7 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
           MaterialPageRoute<void>(
             builder: (_) => VideoPlayerScreen(
               track: track,
+              sourceKey: source.sourceKey,
               headers: headers,
               playback: widget.playback,
             ),
@@ -1214,6 +2456,7 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
               sourceKey: source.sourceKey,
               headers: headers,
               playback: widget.playback,
+              developerLogs: widget.developerLogs,
             ),
           ),
         );
@@ -1226,8 +2469,10 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
           MaterialPageRoute<void>(
             builder: (_) => TextDocumentViewerScreen(
               track: track,
+              sourceKey: source.sourceKey,
               headers: headers,
               playback: widget.playback,
+              developerLogs: widget.developerLogs,
             ),
           ),
         );
@@ -1245,40 +2490,43 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
         '点按打开',
     ];
 
-    return ListTile(
-      key: ValueKey('track-${source.sourceKey}-${track.trackKey}'),
-      dense: false,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 10),
-      leading: _typeIcon(kind, colors, track: track),
-      title: Text(
-        track.title.isEmpty ? track.type : track.title,
-        maxLines: null,
-        softWrap: true,
+    return Material(
+      key: ValueKey('track-ink-material-${source.sourceKey}-${track.trackKey}'),
+      type: MaterialType.transparency,
+      child: ListTile(
+        key: ValueKey('track-${source.sourceKey}-${track.trackKey}'),
+        dense: false,
+        contentPadding: EdgeInsetsDirectional.only(
+          start: 10 + (depth.clamp(0, 4) * 8),
+          end: 10,
+        ),
+        leading: _typeIcon(kind, colors, track: track),
+        title: Text(
+          track.title.trim().isEmpty
+              ? track.type
+              : _displayTranslated(track.title.trim()),
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+        ),
+        subtitle: Text(
+          facts.join(' · '),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (url != null)
+              IconButton(
+                key: ValueKey('download-${source.sourceKey}-${track.trackKey}'),
+                tooltip: '下载',
+                icon: const Icon(Icons.download_outlined),
+                onPressed: () => _download(context, track, source.sourceKey),
+              ),
+          ],
+        ),
+        onTap: action,
       ),
-      subtitle: Text(
-        facts.join(' · '),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (kind == MediaKind.audio && action != null)
-            IconButton(
-              tooltip: kind == MediaKind.audio ? '播放' : '打开',
-              icon: Icon(Icons.play_arrow_rounded),
-              onPressed: action,
-            ),
-          if (url != null)
-            IconButton(
-              key: ValueKey('download-${source.sourceKey}-${track.trackKey}'),
-              tooltip: '下载',
-              icon: const Icon(Icons.download_outlined),
-              onPressed: () => _download(context, track, source.sourceKey),
-            ),
-        ],
-      ),
-      onTap: action,
     );
   }
 
@@ -1331,29 +2579,19 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
       );
     }
     try {
-      final rawUrl = track.downloadUrl ?? track.streamUrl;
-      final headers = rawUrl == null
-          ? const <String, String>{}
-          : await _headersFor(sourceKey, Uri.parse(rawUrl));
-      final file = await downloadMediaFile(track, headers: headers);
-      if (logs != null) {
-        unawaited(
-          logs
-              .record(
-                '媒体下载完成 source=$sourceKey track=${track.trackKey} '
-                'bytes=${file.lengthSync()}',
-              )
-              .catchError((_) {}),
-        );
-      }
+      final source = _work.sourceWorks.firstWhere(
+        (item) => item.sourceKey == sourceKey,
+      );
+      final entry = _downloadableTracks().firstWhere(
+        (item) =>
+            item.source.sourceKey == sourceKey &&
+            item.track.trackKey == track.trackKey,
+      );
+      await _enqueueDownload(context, entry);
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('已保存到 ${file.path}'),
-          action: SnackBarAction(
-            label: '复制路径',
-            onPressed: () => Clipboard.setData(ClipboardData(text: file.path)),
-          ),
+          content: Text('已加入${sourceDisplayName(source.sourceKey)}下载/缓存队列'),
         ),
       );
     } catch (error) {
@@ -1413,4 +2651,57 @@ class _WorkDetailScreenState extends State<WorkDetailScreen> {
     }
     return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
   }
+}
+
+class _LazyTrackExpansion extends StatefulWidget {
+  const _LazyTrackExpansion({
+    super.key,
+    required this.storageKey,
+    required this.initiallyExpanded,
+    required this.builder,
+  });
+
+  final String storageKey;
+  final bool initiallyExpanded;
+  final Widget Function(
+    BuildContext context,
+    bool hasBuiltChildren,
+    ValueChanged<bool> onExpansionChanged,
+  )
+  builder;
+
+  @override
+  State<_LazyTrackExpansion> createState() => _LazyTrackExpansionState();
+}
+
+class _LazyTrackExpansionState extends State<_LazyTrackExpansion> {
+  late bool _hasBuiltChildren = widget.initiallyExpanded;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final savedExpansion = PageStorage.maybeOf(context)
+        ?.readState(context, identifier: widget.storageKey);
+    if (savedExpansion == true) _hasBuiltChildren = true;
+  }
+
+  @override
+  void didUpdateWidget(covariant _LazyTrackExpansion oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.initiallyExpanded && widget.initiallyExpanded) {
+      _hasBuiltChildren = true;
+    }
+  }
+
+  void _onExpansionChanged(bool expanded) {
+    PageStorage.maybeOf(context)
+        ?.writeState(context, expanded, identifier: widget.storageKey);
+    if (expanded && !_hasBuiltChildren) {
+      setState(() => _hasBuiltChildren = true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      widget.builder(context, _hasBuiltChildren, _onExpansionChanged);
 }

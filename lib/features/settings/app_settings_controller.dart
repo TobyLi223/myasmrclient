@@ -6,21 +6,60 @@ import '../../app/developer_log.dart';
 import '../../app/screen_awake_coordinator.dart';
 import '../../data/local/app_settings_repository.dart';
 import '../../domain/card_tag_category.dart';
+import '../../domain/price_tag_color_scheme.dart';
 
 class AppSettingsController extends ChangeNotifier {
-  AppSettingsController(this.repository, {this.developerLogs});
+  AppSettingsController(
+    this.repository, {
+    this.developerLogs,
+    this.onCacheManagementChanged,
+  });
   final AppSettingsRepository repository;
   final DeveloperLogService? developerLogs;
+  final Future<void> Function(CacheManagementSettings settings)?
+  onCacheManagementChanged;
   AppSettings settings = const AppSettings();
   bool loaded = false;
+  bool _disposed = false;
+
   Future<void> load() async {
-    settings = await repository.load();
-    await ScreenAwakeCoordinator.instance.setKeepScreenOnWhilePlaying(
-      settings.keepScreenOnWhilePlaying,
-    );
-    loaded = true;
-    _logChange('loaded');
-    notifyListeners();
+    if (_disposed) return;
+    final stopwatch = Stopwatch()..start();
+    try {
+      settings = await repository.load();
+      if (_disposed) return;
+      await _applyCacheManagement(settings.cacheManagement);
+      if (_disposed) return;
+      await ScreenAwakeCoordinator.instance.setKeepScreenOnWhilePlaying(
+        settings.keepScreenOnWhilePlaying,
+      );
+      if (_disposed) return;
+      loaded = true;
+      _logChange('loaded elapsedMs=${stopwatch.elapsedMilliseconds}');
+      notifyListeners();
+    } on Object catch (error, stackTrace) {
+      if (_disposed) return;
+      loaded = true;
+      unawaited(
+        developerLogs
+            ?.record(
+              '设置读取失败 errorType=${error.runtimeType} '
+              'elapsedMs=${stopwatch.elapsedMilliseconds}',
+              level: DeveloperLogLevel.warning,
+              error: error,
+              stackTrace: stackTrace,
+            )
+            .catchError((_) {}),
+      );
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    super.dispose();
   }
 
   Future<void> setDefaultSource(String value) async {
@@ -28,6 +67,32 @@ class AppSettingsController extends ChangeNotifier {
     settings = _copySettings(defaultSource: value);
     _logChange('defaultSource');
     notifyListeners();
+  }
+
+  Future<void> setCacheManagement(CacheManagementSettings value) async {
+    final normalized = CacheManagementSettings.fromJson(value.toJson());
+    await repository.setCacheManagement(normalized);
+    settings = _copySettings(cacheManagement: normalized);
+    await _applyCacheManagement(normalized);
+    _logChange('cacheManagement');
+    notifyListeners();
+  }
+
+  Future<void> _applyCacheManagement(CacheManagementSettings value) async {
+    try {
+      await onCacheManagementChanged?.call(value);
+    } on Object catch (error, stackTrace) {
+      unawaited(
+        developerLogs
+            ?.record(
+              '缓存管理策略应用失败',
+              level: DeveloperLogLevel.warning,
+              error: error,
+              stackTrace: stackTrace,
+            )
+            .catchError((_) {}),
+      );
+    }
   }
 
   Future<void> setThemeMode(String value) async {
@@ -52,7 +117,7 @@ class AppSettingsController extends ChangeNotifier {
   }
 
   Future<void> setForwardSkipSeconds(int value) async {
-    final normalized = _skipSeconds.contains(value) ? value : 30;
+    final normalized = _skipSeconds.contains(value) ? value : 15;
     await repository.setForwardSkipSeconds(normalized);
     settings = _copySettings(forwardSkipSeconds: normalized);
     _logChange('forwardSkipSeconds');
@@ -60,10 +125,40 @@ class AppSettingsController extends ChangeNotifier {
   }
 
   Future<void> setRewindSkipSeconds(int value) async {
-    final normalized = _skipSeconds.contains(value) ? value : 5;
+    final normalized = _skipSeconds.contains(value) ? value : 15;
     await repository.setRewindSkipSeconds(normalized);
     settings = _copySettings(rewindSkipSeconds: normalized);
     _logChange('rewindSkipSeconds');
+    notifyListeners();
+  }
+
+  Future<void> setPlaybackSpeed(double value) async {
+    final normalized = _normalizePlaybackSpeed(value);
+    await repository.setPlaybackSpeed(normalized);
+    settings = _copySettings(playbackSpeed: normalized);
+    _logChange('playbackSpeed');
+    notifyListeners();
+  }
+
+  Future<void> setVolumeMultiplier(double value) async {
+    final normalized = _normalizeVolumeMultiplier(value);
+    await repository.setVolumeMultiplier(normalized);
+    settings = _copySettings(volumeMultiplier: normalized);
+    _logChange('volumeMultiplier');
+    notifyListeners();
+  }
+
+  Future<void> setReverseChannels(bool value) async {
+    await repository.setReverseChannels(value);
+    settings = _copySettings(reverseChannels: value);
+    _logChange('reverseChannels');
+    notifyListeners();
+  }
+
+  Future<void> setMergeChannels(bool value) async {
+    await repository.setMergeChannels(value);
+    settings = _copySettings(mergeChannels: value);
+    _logChange('mergeChannels');
     notifyListeners();
   }
 
@@ -75,10 +170,10 @@ class AppSettingsController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setShowSubtitles(bool value) async {
-    await repository.setShowSubtitles(value);
-    settings = _copySettings(showSubtitles: value);
-    _logChange('showSubtitles');
+  Future<void> setIgnoreAudioFocus(bool value) async {
+    await repository.setIgnoreAudioFocus(value);
+    settings = _copySettings(ignoreAudioFocus: value);
+    _logChange('ignoreAudioFocus');
     notifyListeners();
   }
 
@@ -137,6 +232,19 @@ class AppSettingsController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setRecentSearches(List<String> value) async {
+    final normalized = value
+        .map((entry) => entry.trim())
+        .where((entry) => entry.isNotEmpty)
+        .toSet()
+        .take(12)
+        .toList(growable: false);
+    await repository.setRecentSearches(normalized);
+    settings = _copySettings(recentSearches: normalized);
+    _logChange('recentSearches');
+    notifyListeners();
+  }
+
   Future<void> setSourceServer(String value) async {
     final normalized = _normalizeChoice(value, _sourceServers, 'api.asmr.one');
     await repository.setSourceServer(normalized);
@@ -157,13 +265,6 @@ class AppSettingsController extends ChangeNotifier {
     await repository.setPreferredAudioType(normalized);
     settings = _copySettings(preferredAudioType: normalized);
     _logChange('preferredAudioType');
-    notifyListeners();
-  }
-
-  Future<void> setBurnInProtection(bool value) async {
-    await repository.setBurnInProtection(value);
-    settings = _copySettings(burnInProtection: value);
-    _logChange('burnInProtection');
     notifyListeners();
   }
 
@@ -223,25 +324,84 @@ class AppSettingsController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setPriceTagColorScheme(PriceTagColorScheme value) async {
+    await repository.setPriceTagColorScheme(value);
+    settings = _copySettings(priceTagColorScheme: value);
+    _logChange('priceTagColorScheme');
+    notifyListeners();
+  }
+
+  Future<void> setAutoTranslateCardTitles(bool value) async {
+    await repository.setAutoTranslateCardTitles(value);
+    settings = _copySettings(autoTranslateCardTitles: value);
+    _logChange('autoTranslateCardTitles');
+    notifyListeners();
+  }
+
+  Future<void> setTranslationProvider(String value) async {
+    final normalized = _normalizeChoice(value, _translationProviders, 'google');
+    await repository.setTranslationProvider(normalized);
+    settings = _copySettings(translationProvider: normalized);
+    _logChange('translationProvider');
+    notifyListeners();
+  }
+
+  Future<void> setTranslationTargetLanguage(String value) async {
+    final normalized = _normalizeChoice(
+      value,
+      _translationTargetLanguages,
+      'zh-CN',
+    );
+    await repository.setTranslationTargetLanguage(normalized);
+    settings = _copySettings(translationTargetLanguage: normalized);
+    _logChange('translationTargetLanguage');
+    notifyListeners();
+  }
+
+  Future<void> setTranslationBingRegion(String value) async {
+    final normalized = value.trim().isEmpty ? 'global' : value.trim();
+    await repository.setTranslationBingRegion(normalized);
+    settings = _copySettings(translationBingRegion: normalized);
+    _logChange('translationBingRegion');
+    notifyListeners();
+  }
+
+  Future<void> setTranslationLlmEndpoint(String value) async {
+    final normalized = value.trim();
+    await repository.setTranslationLlmEndpoint(normalized);
+    settings = _copySettings(translationLlmEndpoint: normalized);
+    _logChange('translationLlmEndpoint');
+    notifyListeners();
+  }
+
+  Future<void> setTranslationLlmModel(String value) async {
+    final normalized = value.trim();
+    await repository.setTranslationLlmModel(normalized);
+    settings = _copySettings(translationLlmModel: normalized);
+    _logChange('translationLlmModel');
+    notifyListeners();
+  }
+
   void _logChange(String field) {
     final logs = developerLogs;
     if (logs == null) return;
-    unawaited(
-      logs
-          .record('设置变更 field=$field')
-          .catchError((_) {}),
-    );
+    unawaited(logs.record('设置变更 field=$field').catchError((_) {}));
   }
 
   AppSettings _copySettings({
+    CacheManagementSettings? cacheManagement,
     String? defaultSource,
     String? themeMode,
     bool? useDynamicColor,
     bool? autoNext,
     int? forwardSkipSeconds,
     int? rewindSkipSeconds,
+    double? playbackSpeed,
+    double? volumeMultiplier,
+    bool? reverseChannels,
+    bool? mergeChannels,
     bool? keepScreenOnWhilePlaying,
-    bool? showSubtitles,
+    bool? ignoreAudioFocus,
     String? contentLanguage,
     String? defaultCloudPlaylistId,
     bool clearDefaultCloudPlaylistId = false,
@@ -253,7 +413,6 @@ class AppSettingsController extends ChangeNotifier {
     String? sourceServer,
     bool? preferEffectsFolder,
     String? preferredAudioType,
-    bool? burnInProtection,
     List<CardTagCategory>? cardTagOrder,
     Set<CardTagCategory>? visibleCardTags,
     Map<CardTagCategory, String>? cardTagColors,
@@ -262,16 +421,29 @@ class AppSettingsController extends ChangeNotifier {
     int? cardMinWidthLandscape,
     bool? showPopularShelf,
     bool? colorCardsByAge,
+    PriceTagColorScheme? priceTagColorScheme,
+    bool? autoTranslateCardTitles,
+    String? translationProvider,
+    String? translationTargetLanguage,
+    String? translationBingRegion,
+    String? translationLlmEndpoint,
+    String? translationLlmModel,
+    List<String>? recentSearches,
   }) => AppSettings(
+    cacheManagement: cacheManagement ?? settings.cacheManagement,
     defaultSource: defaultSource ?? settings.defaultSource,
     themeMode: themeMode ?? settings.themeMode,
     useDynamicColor: useDynamicColor ?? settings.useDynamicColor,
     autoNext: autoNext ?? settings.autoNext,
     forwardSkipSeconds: forwardSkipSeconds ?? settings.forwardSkipSeconds,
     rewindSkipSeconds: rewindSkipSeconds ?? settings.rewindSkipSeconds,
+    playbackSpeed: playbackSpeed ?? settings.playbackSpeed,
+    volumeMultiplier: volumeMultiplier ?? settings.volumeMultiplier,
+    reverseChannels: reverseChannels ?? settings.reverseChannels,
+    mergeChannels: mergeChannels ?? settings.mergeChannels,
     keepScreenOnWhilePlaying:
         keepScreenOnWhilePlaying ?? settings.keepScreenOnWhilePlaying,
-    showSubtitles: showSubtitles ?? settings.showSubtitles,
+    ignoreAudioFocus: ignoreAudioFocus ?? settings.ignoreAudioFocus,
     contentLanguage: contentLanguage ?? settings.contentLanguage,
     defaultCloudPlaylistId: clearDefaultCloudPlaylistId
         ? null
@@ -286,7 +458,6 @@ class AppSettingsController extends ChangeNotifier {
     sourceServer: sourceServer ?? settings.sourceServer,
     preferEffectsFolder: preferEffectsFolder ?? settings.preferEffectsFolder,
     preferredAudioType: preferredAudioType ?? settings.preferredAudioType,
-    burnInProtection: burnInProtection ?? settings.burnInProtection,
     recommenderUuid: settings.recommenderUuid,
     cardTagOrder: cardTagOrder ?? settings.cardTagOrder,
     visibleCardTags: visibleCardTags ?? settings.visibleCardTags,
@@ -297,6 +468,18 @@ class AppSettingsController extends ChangeNotifier {
         cardMinWidthLandscape ?? settings.cardMinWidthLandscape,
     showPopularShelf: showPopularShelf ?? settings.showPopularShelf,
     colorCardsByAge: colorCardsByAge ?? settings.colorCardsByAge,
+    priceTagColorScheme: priceTagColorScheme ?? settings.priceTagColorScheme,
+    autoTranslateCardTitles:
+        autoTranslateCardTitles ?? settings.autoTranslateCardTitles,
+    translationProvider: translationProvider ?? settings.translationProvider,
+    translationTargetLanguage:
+        translationTargetLanguage ?? settings.translationTargetLanguage,
+    translationBingRegion:
+        translationBingRegion ?? settings.translationBingRegion,
+    translationLlmEndpoint:
+        translationLlmEndpoint ?? settings.translationLlmEndpoint,
+    translationLlmModel: translationLlmModel ?? settings.translationLlmModel,
+    recentSearches: recentSearches ?? settings.recentSearches,
   );
 
   String _normalizeChoice(String value, Set<String> choices, String fallback) {
@@ -326,6 +509,22 @@ class AppSettingsController extends ChangeNotifier {
     'm4a',
     'aac',
   };
+  static const _translationProviders = {
+    'google',
+    'caiyun',
+    'openai-compatible',
+  };
+  static const _translationTargetLanguages = {'zh-CN', 'zh-TW', 'en'};
 
   static const _skipSeconds = {5, 10, 15, 30, 45, 60};
+
+  double _normalizePlaybackSpeed(double value) {
+    if (!value.isFinite || value < 0.5 || value > 3.0) return 1.0;
+    return (value * 100).round() / 100;
+  }
+
+  double _normalizeVolumeMultiplier(double value) {
+    if (!value.isFinite || value < 1.0 || value > 8.0) return 1.0;
+    return (value * 10).round() / 10;
+  }
 }

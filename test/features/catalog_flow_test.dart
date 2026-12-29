@@ -194,14 +194,21 @@ void main() {
           work: work,
           repository: works,
           onChanged: () async {},
+          initialSourceKey: 'eara',
         ),
       ),
     );
+    await tester.scrollUntilVisible(find.text('Whisper'), 120);
+    await tester.pumpAndSettle();
     expect(find.text('Eara'), findsOneWidget);
-    expect(find.text('ASMR.ONE'), findsOneWidget);
     expect(find.text('Whisper'), findsOneWidget);
     expect(find.text('Nested Voice'), findsNothing);
     expect(find.text('1 音频 · 2.0 KB'), findsOneWidget);
+    await tester.scrollUntilVisible(find.text('ASMR.ONE'), 120);
+    await tester.pumpAndSettle();
+    expect(find.text('ASMR.ONE'), findsOneWidget);
+    await tester.scrollUntilVisible(find.text('Vol. 1'), 120);
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Vol. 1'));
     await tester.pumpAndSettle();
     expect(find.text('Nested Voice'), findsOneWidget);

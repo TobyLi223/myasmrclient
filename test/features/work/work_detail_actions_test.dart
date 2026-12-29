@@ -3,17 +3,24 @@ import 'dart:convert';
 
 import 'package:asmr_client/data/local/account_session_store.dart';
 import 'package:asmr_client/data/local/app_database.dart';
+import 'package:asmr_client/data/local/app_settings_repository.dart';
 import 'package:asmr_client/data/remote/asmr_one_repository.dart';
 import 'package:asmr_client/data/local/work_repository.dart';
+import 'package:asmr_client/data/local/translation_credential_store.dart';
+import 'package:asmr_client/data/translation_service.dart';
 import 'package:asmr_client/data/remote/eara_parser.dart';
 import 'package:asmr_client/domain/source_work.dart';
+import 'package:asmr_client/domain/translation_provider.dart';
 import 'package:asmr_client/domain/track_node.dart';
 import 'package:asmr_client/domain/work.dart';
 import 'package:asmr_client/features/account/asmr_one_account_controller.dart';
 import 'package:asmr_client/features/media/media_file_service.dart';
+import 'package:asmr_client/features/media/image_viewer_screen.dart';
 import 'package:asmr_client/features/player/audio_playback_service.dart';
 import 'package:asmr_client/features/player/playback_controller.dart';
 import 'package:asmr_client/features/work/work_detail_screen.dart';
+import 'package:asmr_client/features/settings/translation_service_scope.dart';
+import 'package:asmr_client/widgets/cached_cover_image.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -29,6 +36,36 @@ class _DetailTokenStore implements AccountTokenStore {
 
   @override
   Future<void> saveToken(String token) async {}
+}
+
+Future<void> _waitForCondition(
+  WidgetTester tester,
+  bool Function() condition, {
+  required String description,
+}) async {
+  for (var attempt = 0; attempt < 100 && !condition(); attempt++) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 20)),
+    );
+    await tester.pump();
+  }
+  expect(condition(), isTrue, reason: 'Timed out waiting for $description');
+}
+
+Future<void> _ensureTrackTileBelowAppBar(
+  WidgetTester tester,
+  Finder trackTile,
+) async {
+  await tester.scrollUntilVisible(trackTile, 120);
+  await tester.pumpAndSettle();
+
+  final list = find.byType(ListView).first;
+  final tileTop = tester.getRect(trackTile).top;
+  final safeTop = tester.getRect(find.byType(AppBar).first).bottom + 12;
+  if (tileTop < safeTop) {
+    await tester.drag(list, Offset(0, safeTop - tileTop + 16));
+    await tester.pumpAndSettle();
+  }
 }
 
 void main() {
@@ -70,11 +107,12 @@ void main() {
     await tester.pump();
 
     await tester.longPress(find.byKey(const ValueKey('favorite-RJ000099')));
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    await _waitForCondition(
+      tester,
+      () => find.text('管理收藏位置').evaluate().isNotEmpty,
+      description: 'local favorite collections dialog',
     );
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
 
     expect(find.text('管理收藏位置'), findsOneWidget);
     expect(find.text('本地收藏'), findsOneWidget);
@@ -133,11 +171,12 @@ void main() {
         ),
       );
       await tester.longPress(find.byKey(const ValueKey('favorite-RJ000239')));
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      await _waitForCondition(
+        tester,
+        () => find.text('官方收藏夹').evaluate().isNotEmpty,
+        description: 'official favourites option',
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpAndSettle();
 
       final officialTarget = find.byKey(
         const ValueKey('favorite-target-official-favourites'),
@@ -148,11 +187,12 @@ void main() {
       await tester.pump();
       expect(tester.widget<CheckboxListTile>(officialTarget).value, isTrue);
       await tester.tap(find.byKey(const ValueKey('favorite-dialog-confirm')));
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      await _waitForCondition(
+        tester,
+        () => requests.any((request) => request.url.path == '/api/review'),
+        description: 'official favorite request',
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpAndSettle();
 
       final reviewRequests = requests
           .where((request) => request.url.path == '/api/review')
@@ -237,6 +277,109 @@ void main() {
     },
   );
 
+  testWidgets(
+    'Eara detail shows only Eara and ASMR.ONE while retaining other cached sources',
+    (tester) async {
+      final database = (await tester.runAsync(
+        () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
+      ))!;
+      final repository = WorkRepository(database: database);
+      var lookupRj = '';
+      const eara = SourceWork(
+        sourceKey: 'eara',
+        sourceId: 'eara-777',
+        rj: 'RJ000777',
+        title: 'Eara edition',
+        tracks: [
+          TrackNode(
+            trackKey: 'eara-track',
+            parentKey: null,
+            title: 'Eara voice.mp3',
+            type: 'audio',
+            sortOrder: 0,
+          ),
+        ],
+      );
+      const otherSource = SourceWork(
+        sourceKey: 'japanese-asmr',
+        sourceId: 'ja-777',
+        rj: 'RJ000777',
+        title: 'Other source edition',
+      );
+      const asmrOne = SourceWork(
+        sourceKey: 'asmr-one',
+        sourceId: '42',
+        rj: 'RJ000777',
+        title: 'ASMR.ONE edition',
+        tracks: [
+          TrackNode(
+            trackKey: 'asmr-track',
+            parentKey: null,
+            title: 'ASMR.ONE voice.mp3',
+            type: 'audio',
+            sortOrder: 0,
+          ),
+        ],
+      );
+      await tester.runAsync(() => repository.upsertSourceWork(otherSource));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: WorkDetailScreen(
+            work: const Work(
+              rj: 'RJ000777',
+              title: 'Eara edition',
+              sourceWorks: [eara, otherSource],
+              isFavorite: false,
+            ),
+            repository: repository,
+            onChanged: () async {},
+            initialSourceKey: 'eara',
+            onLoadSourceTracks: (source) async => source,
+            onFindAsmrOneWorkByRj: (rj) async {
+              lookupRj = rj;
+              return asmrOne;
+            },
+          ),
+        ),
+      );
+      await _waitForCondition(
+        tester,
+        () => lookupRj.isNotEmpty,
+        description: 'ASMR.ONE RJ lookup',
+      );
+      final asmrOneHeader = find.byKey(
+        const ValueKey('work-detail-source-header-asmr-one'),
+      );
+      final otherSourceHeader = find.byKey(
+        const ValueKey('work-detail-source-header-japanese-asmr'),
+      );
+      await tester.scrollUntilVisible(asmrOneHeader, 260);
+      await tester.pumpAndSettle();
+
+      expect(lookupRj, 'RJ000777');
+      expect(
+        find.byKey(const ValueKey('work-detail-source-header-eara')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('work-detail-source-header-asmr-one')),
+        findsOneWidget,
+      );
+      expect(otherSourceHeader, findsNothing);
+      expect(find.text('ASMR.ONE voice.mp3'), findsOneWidget);
+      final cached = await tester.runAsync(
+        () => repository.getWorkSummary('RJ000777'),
+      );
+      expect(
+        cached?.sourceWorks.map((source) => source.sourceKey),
+        contains('japanese-asmr'),
+      );
+
+      await tester.runAsync(database.close);
+    },
+  );
+
   testWidgets('detail duration keeps clock format with a tight schedule icon', (
     tester,
   ) async {
@@ -286,6 +429,395 @@ void main() {
 
     await tester.runAsync(database.close);
   });
+
+  testWidgets('detail hero lets the title surface overlap the cover', (
+    tester,
+  ) async {
+    final database = (await tester.runAsync(
+      () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
+    ))!;
+    final repository = WorkRepository(database: database);
+    const work = Work(
+      rj: 'RJ000003',
+      title: 'Hero detail title',
+      sourceWorks: [
+        SourceWork(
+          sourceKey: 'eara',
+          sourceId: 'hero',
+          rj: 'RJ000003',
+          title: 'Hero detail title',
+          coverUrl: 'https://media.test/cover.jpg',
+        ),
+      ],
+      isFavorite: false,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WorkDetailScreen(
+          work: work,
+          repository: repository,
+          onChanged: () async {},
+        ),
+      ),
+    );
+    await tester.pump();
+
+    final cover = find.byKey(const ValueKey('work-detail-hero-cover'));
+    final title = find.byKey(const ValueKey('work-detail-hero-title'));
+    final titleSurface = find.byKey(
+      const ValueKey('work-detail-hero-title-surface'),
+    );
+    expect(cover, findsOneWidget);
+    expect(find.byType(CachedCoverImage), findsOneWidget);
+    expect(title, findsOneWidget);
+    expect(titleSurface, findsOneWidget);
+    final coverRect = tester.getRect(cover);
+    final titleSurfaceRect = tester.getRect(titleSurface);
+    expect(titleSurfaceRect.top, lessThan(coverRect.bottom));
+    expect(titleSurfaceRect.bottom, greaterThan(coverRect.bottom));
+    expect(tester.getSize(cover).width, greaterThan(160));
+    expect(tester.widget<Text>(title).style?.fontSize ?? 0, lessThan(30));
+
+    await tester.runAsync(database.close);
+  });
+
+  testWidgets('detail hero keeps a poster-scale cover on portrait screens', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(420, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final database = (await tester.runAsync(
+      () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
+    ))!;
+    final repository = WorkRepository(database: database);
+    const work = Work(
+      rj: 'RJ000004',
+      title: 'Poster scale hero',
+      sourceWorks: [
+        SourceWork(
+          sourceKey: 'eara',
+          sourceId: 'poster',
+          rj: 'RJ000004',
+          title: 'Poster scale hero',
+          coverUrl: 'https://media.test/poster.jpg',
+        ),
+      ],
+      isFavorite: false,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WorkDetailScreen(
+          work: work,
+          repository: repository,
+          onChanged: () async {},
+        ),
+      ),
+    );
+    await tester.pump();
+
+    final cover = find.byKey(const ValueKey('work-detail-hero-cover'));
+    final coverSize = tester.getSize(cover);
+    expect(coverSize.height, greaterThanOrEqualTo(coverSize.width * 0.75));
+
+    await tester.runAsync(database.close);
+  });
+
+  testWidgets(
+    'detail page translation covers Japanese title and filenames and can be undone',
+    (tester) async {
+      final database = (await tester.runAsync(
+        () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
+      ))!;
+      final repository = WorkRepository(database: database);
+      const source = SourceWork(
+        sourceKey: 'eara',
+        sourceId: 'japanese-detail',
+        rj: 'RJ000049',
+        title: '雨音の夜',
+        tracks: [
+          TrackNode(
+            trackKey: 'track-japanese-title',
+            parentKey: null,
+            title: '01_雨音の夜.mp3',
+            type: 'audio',
+            streamUrl: 'https://media.test/track.mp3',
+            sortOrder: 0,
+          ),
+        ],
+      );
+      const work = Work(
+        rj: 'RJ000049',
+        title: '雨音の夜',
+        sourceWorks: [source],
+        isFavorite: false,
+      );
+      final translations = TranslationService(
+        settingsReader: () => const AppSettings(),
+        credentials: TranslationCredentialStore(),
+        providerFactory: (_) async => _PrefixTranslationProvider(),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TranslationServiceScope(
+            service: translations,
+            child: WorkDetailScreen(
+              work: work,
+              repository: repository,
+              onChanged: () async {},
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(
+        find.byKey(const ValueKey('work-detail-translate-page-button')),
+      );
+      await tester.pump();
+      await tester.pumpAndSettle();
+
+      expect(find.text('译:雨音の夜'), findsOneWidget);
+      expect(find.text('01_译:雨音の夜.mp3'), findsOneWidget);
+
+      await tester.longPress(
+        find.byKey(const ValueKey('work-detail-hero-title')),
+      );
+      await tester.pump();
+      expect(find.text('雨音の夜'), findsOneWidget);
+      expect(find.text('01_译:雨音の夜.mp3'), findsOneWidget);
+
+      await tester.tap(
+        find.byKey(const ValueKey('work-detail-translate-page-button')),
+      );
+      await tester.pump();
+      expect(find.text('雨音の夜'), findsOneWidget);
+      expect(find.text('01_雨音の夜.mp3'), findsOneWidget);
+      await tester.runAsync(database.close);
+    },
+  );
+
+  testWidgets('detail header follows the Eara album layout', (tester) async {
+    final database = (await tester.runAsync(
+      () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
+    ))!;
+    final repository = WorkRepository(database: database);
+    const work = Work(
+      rj: 'RJ000007',
+      title: 'Eara album header',
+      sourceWorks: [
+        SourceWork(
+          sourceKey: 'eara',
+          sourceId: 'eara-header',
+          rj: 'RJ000007',
+          title: 'Eara album header',
+          pageUrl: 'https://eara.test/RJ000007',
+          metadataJson: '{"circle":"绵冥子スプリング","cvs":"みもりあいの,春乃つくし"}',
+          tags: ['舔耳', '梦莉', '处女'],
+        ),
+      ],
+      isFavorite: false,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WorkDetailScreen(
+          work: work,
+          repository: repository,
+          onChanged: () async {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      find.byKey(const ValueKey('work-detail-language-button')),
+      findsNothing,
+    );
+    final favoriteScrim = tester.widget<DecoratedBox>(
+      find.byKey(const ValueKey('work-detail-favorite-scrim')),
+    );
+    expect(
+      (favoriteScrim.decoration as BoxDecoration).color,
+      Colors.black.withValues(alpha: 0.34),
+    );
+    expect(
+      find.byKey(const ValueKey('work-detail-info-section')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('work-detail-action-bar')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('work-detail-source-header-eara')),
+      findsOneWidget,
+    );
+    expect(find.text('绵冥子スプリング'), findsOneWidget);
+    expect(find.text('みもりあいの、春乃つくし'), findsOneWidget);
+    expect(find.text('#舔耳'), findsOneWidget);
+    expect(find.text('打开网页'), findsOneWidget);
+
+    final actionBar = tester.getRect(
+      find.byKey(const ValueKey('work-detail-action-bar')),
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('work-detail-action-bar')),
+        matching: find.byIcon(Icons.translate),
+      ),
+      findsNothing,
+    );
+    expect(actionBar.width, greaterThan(300));
+    expect(actionBar.height, greaterThanOrEqualTo(48));
+
+    await tester.runAsync(database.close);
+  });
+
+  testWidgets('tapping the unique detail cover opens an image viewer', (
+    tester,
+  ) async {
+    final database = (await tester.runAsync(
+      () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
+    ))!;
+    final repository = WorkRepository(database: database);
+    const work = Work(
+      rj: 'RJ000005',
+      title: 'Static detail cover',
+      sourceWorks: [
+        SourceWork(
+          sourceKey: 'eara',
+          sourceId: 'static-cover',
+          rj: 'RJ000005',
+          title: 'Static detail cover',
+          coverUrl: 'https://media.test/static-cover.jpg',
+        ),
+      ],
+      isFavorite: false,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WorkDetailScreen(
+          work: work,
+          repository: repository,
+          onChanged: () async {},
+        ),
+      ),
+    );
+    await tester.tap(find.byKey(const ValueKey('work-detail-hero-cover')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byType(ImageViewerScreen), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(database.close);
+  });
+
+  testWidgets(
+    'track folder gestures leave the detail list vertically scrollable',
+    (tester) async {
+      tester.view.physicalSize = const Size(420, 720);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final database = (await tester.runAsync(
+        () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
+      ))!;
+      final repository = WorkRepository(database: database);
+      final audio = _TrackSelectionAudioService();
+      final playback = PlaybackController(works: repository, audio: audio);
+      final source = SourceWork(
+        sourceKey: 'eara',
+        sourceId: 'scrolling-tracks',
+        rj: 'RJ000006',
+        title: 'Scrollable track tree',
+        tracks: [
+          const TrackNode(
+            trackKey: 'volume',
+            parentKey: null,
+            title: 'Vol. 1',
+            type: 'folder',
+            sortOrder: 0,
+          ),
+          const TrackNode(
+            trackKey: 'nested',
+            parentKey: 'volume',
+            title: 'Nested Voice',
+            type: 'audio',
+            streamUrl: 'https://media.test/nested.mp3',
+            sortOrder: 0,
+          ),
+          for (var index = 0; index < 8; index++)
+            TrackNode(
+              trackKey: 'root-$index',
+              parentKey: null,
+              title: 'Root track $index',
+              type: 'audio',
+              streamUrl: 'https://media.test/root-$index.mp3',
+              sortOrder: index + 1,
+            ),
+        ],
+      );
+      final work = Work(
+        rj: 'RJ000006',
+        title: 'Scrollable track tree',
+        sourceWorks: [source],
+        isFavorite: false,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: WorkDetailScreen(
+            work: work,
+            repository: repository,
+            onChanged: () async {},
+            playback: playback,
+          ),
+        ),
+      );
+      final volumeTile = find.text('Vol. 1');
+      final nestedTile = find.byKey(const ValueKey('track-eara-nested'));
+      await _ensureTrackTileBelowAppBar(tester, volumeTile);
+      await tester.tap(find.text('Vol. 1'));
+      await tester.pumpAndSettle();
+      expect(find.text('Nested Voice'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('track-ink-material-eara-nested')),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+      await _ensureTrackTileBelowAppBar(tester, nestedTile);
+
+      final list = find.byType(ListView).first;
+      final listScrollable = find.descendant(
+        of: list,
+        matching: find.byType(Scrollable),
+      );
+      final position = tester.state<ScrollableState>(listScrollable).position;
+      final offsetBeforeDrag = position.pixels;
+      await tester.drag(find.text('Nested Voice'), const Offset(0, -140));
+      await tester.pumpAndSettle();
+      expect(position.pixels, greaterThan(offsetBeforeDrag));
+
+      await _ensureTrackTileBelowAppBar(tester, volumeTile);
+      await tester.tap(volumeTile);
+      await tester.pumpAndSettle();
+      expect(find.text('Nested Voice'), findsNothing);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(playback.dispose);
+      await tester.runAsync(audio.dispose);
+      await tester.runAsync(database.close);
+    },
+  );
 
   test('uses the matching subtitle track supplied by the work source', () {
     const source = SourceWork(
@@ -355,6 +887,118 @@ void main() {
     );
   });
 
+  test(
+    'matches double-extension WebVTT files beside multiple audio tracks',
+    () {
+      const source = SourceWork(
+        sourceKey: 'asmr-one',
+        sourceId: '9879',
+        rj: 'RJ009879',
+        title: 'Captioned work',
+        tracks: [
+          TrackNode(
+            trackKey: 'audio-one',
+            parentKey: 'folder',
+            title: '01 Voice.mp3',
+            type: 'audio',
+            streamUrl: 'https://api.asmr.one/api/media/stream/audio-one',
+            sortOrder: 0,
+          ),
+          TrackNode(
+            trackKey: 'audio-two',
+            parentKey: 'folder',
+            title: '02 Voice.mp3',
+            type: 'audio',
+            streamUrl: 'https://api.asmr.one/api/media/stream/audio-two',
+            sortOrder: 1,
+          ),
+          TrackNode(
+            trackKey: 'caption-one',
+            parentKey: 'folder',
+            title: '01 Voice.mp3.vtt',
+            type: 'text/plain',
+            streamUrl: 'https://api.asmr.one/api/media/stream/caption-one',
+            sortOrder: 2,
+          ),
+          TrackNode(
+            trackKey: 'caption-two',
+            parentKey: 'folder',
+            title: '02 Voice.mp3.vtt',
+            type: 'text/plain',
+            streamUrl: 'https://api.asmr.one/api/media/stream/caption-two',
+            sortOrder: 3,
+          ),
+        ],
+      );
+
+      final queue = audioTracksForSource(source);
+
+      expect(queue.map((track) => track.lyricsUrl).toList(), [
+        'https://api.asmr.one/api/media/stream/caption-one',
+        'https://api.asmr.one/api/media/stream/caption-two',
+      ]);
+    },
+  );
+
+  test('keeps all matching LRC, VTT, and TXT subtitle choices', () {
+    const source = SourceWork(
+      sourceKey: 'asmr-one',
+      sourceId: '9880',
+      rj: 'RJ009880',
+      title: 'Multiple subtitle formats',
+      tracks: [
+        TrackNode(
+          trackKey: 'audio',
+          parentKey: 'folder',
+          title: 'Voice.MP3',
+          type: 'audio',
+          streamUrl: 'https://api.asmr.one/api/media/stream/audio',
+          sortOrder: 0,
+        ),
+        TrackNode(
+          trackKey: 'lrc',
+          parentKey: 'folder',
+          title: 'Voice.lrc',
+          type: 'text/plain',
+          streamUrl: 'https://api.asmr.one/api/media/stream/lrc',
+          sortOrder: 1,
+        ),
+        TrackNode(
+          trackKey: 'vtt',
+          parentKey: 'folder',
+          title: 'Voice.MP3.VTT',
+          type: 'application/octet-stream',
+          streamUrl: 'https://api.asmr.one/api/media/stream/vtt',
+          sortOrder: 2,
+        ),
+        TrackNode(
+          trackKey: 'txt',
+          parentKey: 'folder',
+          title: 'Voice.txt',
+          type: 'text/plain',
+          streamUrl: 'https://api.asmr.one/api/media/stream/txt',
+          sortOrder: 3,
+        ),
+        TrackNode(
+          trackKey: 'notes',
+          parentKey: 'folder',
+          title: 'Readme.txt',
+          type: 'text/plain',
+          streamUrl: 'https://api.asmr.one/api/media/stream/notes',
+          sortOrder: 4,
+        ),
+      ],
+    );
+
+    final track = audioTracksForSource(source).single;
+
+    expect(track.lyricsUrl, 'https://api.asmr.one/api/media/stream/lrc');
+    expect(
+      track.subtitleAttachments.map((attachment) => attachment.title).toList(),
+      ['Voice.lrc', 'Voice.MP3.VTT', 'Voice.txt'],
+    );
+  });
+
   test('associates ASMR.ONE TXT subtitle tracks', () {
     const source = SourceWork(
       sourceKey: 'asmr-one',
@@ -387,7 +1031,7 @@ void main() {
     );
   });
 
-  test('Eara playback does not attach unsupported lyrics or subtitles', () {
+  test('Eara playback attaches matching lyrics and subtitle tracks', () {
     const source = SourceWork(
       sourceKey: 'eara',
       sourceId: '1',
@@ -451,8 +1095,16 @@ void main() {
     expect(queue, hasLength(1));
     expect(queue.single.trackKey, 'a');
     expect(queue.single.album, 'Rain Work');
-    expect(queue.single.lyrics, isNull);
-    expect(queue.single.lyricsUrl, isNull);
+    expect(queue.single.workTitle, 'Rain Work');
+    expect(
+      audioTracksForSource(
+        source,
+        workTitle: 'Canonical work title',
+      ).single.workTitle,
+      'Canonical work title',
+    );
+    expect(queue.single.lyrics, 'line one\nline two');
+    expect(queue.single.lyricsUrl, 'https://cdn.test/track/a.lrc');
   });
 
   testWidgets('tapping a non-first track keeps its index for both sources', (
@@ -514,8 +1166,10 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      expect(find.byTooltip('播放'), findsNothing);
       final secondTrack = find.byKey(ValueKey('track-$sourceKey-second'));
       await tester.ensureVisible(secondTrack);
+      await tester.pumpAndSettle();
       await tester.tap(secondTrack);
       await tester.pumpAndSettle();
 
@@ -530,6 +1184,60 @@ void main() {
       await tester.runAsync(audio.dispose);
     }
 
+    await tester.runAsync(database.close);
+  });
+
+  testWidgets('does not offer playback for a track without a playable URL', (
+    tester,
+  ) async {
+    final database = (await tester.runAsync(
+      () => AppDatabase.openInMemory(factory: databaseFactoryFfi),
+    ))!;
+    final repository = WorkRepository(database: database);
+    final audio = _TrackSelectionAudioService();
+    final playback = PlaybackController(works: repository, audio: audio);
+    const source = SourceWork(
+      sourceKey: 'eara',
+      sourceId: 'eara-invalid',
+      rj: 'RJ000201',
+      title: 'Invalid media',
+      tracks: [
+        TrackNode(
+          trackKey: 'invalid-audio',
+          parentKey: null,
+          title: 'Invalid audio.mp3',
+          type: 'audio',
+          streamUrl: 'https://japaneseasmr.com/RJ000201/page.mp3',
+          downloadUrl: 'https://japaneseasmr.com/RJ000201/page.mp3',
+          sortOrder: 0,
+        ),
+      ],
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WorkDetailScreen(
+          work: const Work(
+            rj: 'RJ000201',
+            title: 'Invalid media',
+            sourceWorks: [source],
+            isFavorite: false,
+          ),
+          repository: repository,
+          onChanged: () async {},
+          playback: playback,
+          initialSourceKey: 'eara',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Invalid audio.mp3'), findsOneWidget);
+    expect(find.byTooltip('播放'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(playback.dispose);
+    await tester.runAsync(audio.dispose);
     await tester.runAsync(database.close);
   });
 
@@ -833,6 +1541,78 @@ void main() {
     },
   );
 
+  test('does not auto-match a subtitle from a different folder', () {
+    const source = SourceWork(
+      sourceKey: 'asmr-one',
+      sourceId: 'cross-folder',
+      rj: 'RJ005679',
+      title: 'Subtitle in another folder',
+      tracks: [
+        TrackNode(
+          trackKey: 'audio',
+          parentKey: 'audio-folder',
+          title: '01 Voice.mp3',
+          type: 'audio',
+          streamUrl: 'https://cdn.test/01-voice.mp3',
+          sortOrder: 0,
+        ),
+        TrackNode(
+          trackKey: 'subtitle',
+          parentKey: 'subtitle-folder',
+          title: '01 Voice.lrc',
+          type: 'text/plain',
+          streamUrl: 'https://cdn.test/01-voice.lrc',
+          sortOrder: 0,
+        ),
+      ],
+    );
+
+    expect(audioTracksForSource(source).single.lyricsUrl, isNull);
+  });
+
+  test(
+    'does not match cross-folder subtitles to duplicate audio basenames',
+    () {
+      const source = SourceWork(
+        sourceKey: 'asmr-one',
+        sourceId: 'ambiguous-cross-folder',
+        rj: 'RJ005680',
+        title: 'Duplicate names in different folders',
+        tracks: [
+          TrackNode(
+            trackKey: 'audio-one',
+            parentKey: 'folder-one',
+            title: '01 Voice.mp3',
+            type: 'audio',
+            streamUrl: 'https://cdn.test/one/01-voice.mp3',
+            sortOrder: 0,
+          ),
+          TrackNode(
+            trackKey: 'audio-two',
+            parentKey: 'folder-two',
+            title: '01 Voice.mp3',
+            type: 'audio',
+            streamUrl: 'https://cdn.test/two/01-voice.mp3',
+            sortOrder: 0,
+          ),
+          TrackNode(
+            trackKey: 'subtitle',
+            parentKey: 'subtitle-folder',
+            title: '01 Voice.lrc',
+            type: 'text/plain',
+            streamUrl: 'https://cdn.test/subtitles/01-voice.lrc',
+            sortOrder: 0,
+          ),
+        ],
+      );
+
+      expect(
+        audioTracksForSource(source).map((track) => track.lyricsUrl).toList(),
+        [null, null],
+      );
+    },
+  );
+
   test(
     'audio queue follows track sort order even when source input is shuffled',
     () {
@@ -867,6 +1647,15 @@ void main() {
       ]);
     },
   );
+}
+
+class _PrefixTranslationProvider implements TranslationProvider {
+  @override
+  Future<String> translate(
+    String text, {
+    String? sourceLanguage,
+    required String targetLanguage,
+  }) async => '译:$text';
 }
 
 class _TrackSelectionAudioService implements AudioPlaybackService {
@@ -913,6 +1702,8 @@ class _TrackSelectionAudioService implements AudioPlaybackService {
 
   @override
   Future<void> setAutomaticNextEnabled(bool enabled) async {}
+  @override
+  Future<void> setPlaybackMode(PlaybackMode mode) async {}
   @override
   Future<void> seekToIndex(int index) async {}
   @override

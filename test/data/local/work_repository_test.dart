@@ -1,9 +1,11 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:asmr_client/data/local/app_database.dart';
 import 'package:asmr_client/data/local/work_repository.dart';
 import 'package:asmr_client/domain/playback_state.dart';
 import 'package:asmr_client/domain/saved_work_options.dart';
+import 'package:asmr_client/domain/catalog_term.dart';
 import 'package:asmr_client/domain/source_work.dart';
 import 'package:asmr_client/domain/track_node.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -60,6 +62,44 @@ void main() {
     ],
   );
 
+  test(
+    'refreshing a Japanese ASMR observation leaves the shared title alone',
+    () async {
+      await repository.upsertSourceWork(
+        sourceWork(
+          sourceKey: 'eara',
+          sourceId: 'eara-42',
+          title: 'Shared title',
+        ),
+      );
+      await repository.setFavorite('RJ001234', true);
+      await repository.upsertSourceWork(
+        sourceWork(
+          sourceKey: 'japanese-asmr',
+          sourceId: '153115',
+          title: 'Original post',
+        ),
+      );
+      await repository.upsertSourceWork(
+        sourceWork(
+          sourceKey: 'japanese-asmr',
+          sourceId: '153115',
+          title: 'Updated post',
+        ),
+      );
+
+      final shared = (await repository.getWork('RJ001234'))!;
+      expect(shared.title, 'Shared title');
+      expect(shared.isFavorite, isTrue);
+      expect(
+        shared.sourceWorks
+            .singleWhere((work) => work.sourceKey == 'japanese-asmr')
+            .title,
+        'Updated post',
+      );
+    },
+  );
+
   test('fresh schema creates local saved collections and indexes', () async {
     final tables = await database.database.rawQuery(
       "SELECT name FROM sqlite_master WHERE type='table'",
@@ -76,9 +116,183 @@ void main() {
       containsAll([
         'idx_saved_state_favorite_updated',
         'idx_saved_collection_works_rj',
+        'idx_catalog_terms_suggest_order',
+        'idx_catalog_term_entity_names_search',
+      ]),
+    );
+    final catalogTables = await database.database.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'table'",
+    );
+    expect(
+      catalogTables.map((row) => row['name']),
+      containsAll([
+        'catalog_term_entities',
+        'catalog_term_entity_names',
+        'catalog_term_mappings',
+        'catalog_term_sync_state',
+      ]),
+    );
+    final sourceColumns = await database.database.rawQuery(
+      'PRAGMA table_info(source_works)',
+    );
+    expect(
+      sourceColumns.map((row) => row['name']),
+      containsAll([
+        'thumbnail_cover_url',
+        'thumbnail_cache_url',
+        'thumbnail_bytes',
+        'thumbnail_cached_at',
       ]),
     );
   });
+
+  test('seeds canonical age ratings with localized names for cross-source mapping', () async {
+    final rows = await database.database.query(
+      'catalog_term_entity_names',
+      columns: ['source_term_id', 'locale', 'display_value'],
+      where: 'source_key = ? AND term_type = ?',
+      whereArgs: ['canonical', 'age_rating'],
+      orderBy: 'source_term_id, locale',
+    );
+
+    expect(
+      rows.map(
+        (row) =>
+            '${row['source_term_id']}:${row['locale']}:${row['display_value']}',
+      ),
+      containsAll([
+        'general:zh-Hans:全年龄',
+        'general:zh-Hant:全年齡',
+        'general:ja:全年齢',
+        'general:en:All ages',
+        'general:romaji:zen nenrei',
+        'r15:zh-Hans:R-15',
+        'r15:ja:R-15',
+        'r15:en:R-15',
+        'adult:zh-Hans:R-18',
+        'adult:zh-Hant:R-18',
+        'adult:ja:成人向け',
+        'adult:en:Adult',
+        'adult:romaji:seijin-muke',
+      ]),
+    );
+    expect(rows.map((row) => row['source_term_id']).toSet(), {
+      'general',
+      'r15',
+      'adult',
+    });
+    expect(
+      (await repository.suggestCanonicalAgeRatings(query: '全年龄'))
+          .map((term) => term.key),
+      ['general'],
+    );
+    expect(
+      (await repository.suggestCanonicalAgeRatings(query: 'R15')).single.key,
+      'r15',
+    );
+    expect(
+      (await repository.suggestCanonicalAgeRatings(query: '成人向け'))
+          .single
+          .excludeExpression,
+      r'$-age:adult$',
+    );
+    expect(
+      (await repository.suggestCanonicalAgeRatings(query: r'$-age:adult$'))
+          .map((term) => term.excludeExpression),
+      [r'$-age:adult$'],
+    );
+  });
+
+  test(
+    'version 12 catalog upgrades without discarding learned names',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'asmr-client-catalog-v12-db-',
+      );
+      final path = '${directory.path}${Platform.pathSeparator}catalog.sqlite';
+      AppDatabase? upgraded;
+      try {
+        final legacy = await databaseFactoryFfi.openDatabase(
+          path,
+          options: OpenDatabaseOptions(
+            version: 12,
+            onCreate: (db, _) async {
+              await db.execute('''
+              CREATE TABLE catalog_terms (
+                source_key TEXT NOT NULL,
+                term_type TEXT NOT NULL,
+                normalized_value TEXT NOT NULL,
+                display_value TEXT NOT NULL,
+                first_seen_at TEXT NOT NULL,
+                PRIMARY KEY (source_key, term_type, normalized_value)
+              )
+            ''');
+              await db.execute('''
+              CREATE INDEX idx_catalog_terms_prefix
+              ON catalog_terms(source_key, term_type, normalized_value)
+            ''');
+              await db.insert('catalog_terms', {
+                'source_key': 'asmr-one',
+                'term_type': 'tag',
+                'normalized_value': 'whispers',
+                'display_value': 'Whispers',
+                'first_seen_at': '2026-12-20T00:00:00.000Z',
+              });
+            },
+          ),
+        );
+        await legacy.close();
+
+        upgraded = await AppDatabase.open(
+          path: path,
+          factory: databaseFactoryFfi,
+        );
+        final names = await upgraded.database.query(
+          'catalog_terms',
+          where: 'source_key = ? AND term_type = ?',
+          whereArgs: ['asmr-one', 'tag'],
+        );
+        final tables = await upgraded.database.rawQuery(
+          "SELECT name FROM sqlite_master WHERE type = 'table'",
+        );
+        final indexes = await upgraded.database.rawQuery(
+          "SELECT name FROM sqlite_master WHERE type = 'index'",
+        );
+        expect(names.single['display_value'], 'Whispers');
+        expect(
+          tables.map((row) => row['name']),
+          containsAll([
+            'catalog_term_entities',
+            'catalog_term_entity_names',
+            'catalog_term_mappings',
+            'catalog_term_sync_state',
+          ]),
+        );
+        final ageRatingIds = await upgraded.database.rawQuery('''
+          SELECT source_term_id
+          FROM catalog_term_entities
+          WHERE source_key = 'canonical' AND term_type = 'age_rating'
+          ORDER BY source_term_id
+          ''');
+        expect(ageRatingIds.map((row) => row['source_term_id']), [
+          'adult',
+          'general',
+          'r15',
+        ]);
+        expect(
+          indexes.map((row) => row['name']),
+          contains('idx_catalog_terms_suggest_order'),
+        );
+        expect(
+          indexes.map((row) => row['name']),
+          isNot(contains('idx_catalog_terms_prefix')),
+        );
+      } finally {
+        await upgraded?.close();
+        await directory.delete(recursive: true);
+      }
+    },
+  );
 
   test('persists source and track metadata for display', () async {
     await repository.upsertSourceWork(sourceWorkWithMetadata());
@@ -89,6 +303,441 @@ void main() {
     expect(stored.tracks.single.mimeType, 'audio/mpeg');
     expect(stored.tracks.single.fileSizeBytes, 987654);
   });
+
+  test(
+    'stores card metadata and thumbnail bytes in the same source record',
+    () async {
+      final card = SourceWork(
+        sourceKey: 'asmr-one',
+        sourceId: 'card-10',
+        rj: 'RJ00999998',
+        title: 'Cached card',
+        coverUrl: 'https://covers.test/main.jpg',
+        thumbnailCoverUrl: 'https://covers.test/240x240.jpg',
+        metadataJson: '{"circle":"Quiet Circle"}',
+        tags: const ['Whispers'],
+        duration: const Duration(minutes: 4),
+        thumbnailBytes: Uint8List.fromList([10, 20, 30, 40]),
+      );
+
+      await repository.upsertSourceWork(card);
+
+      final stored = (await repository.getWork('RJ00999998'))!
+          .sourceWorks
+          .single;
+      final sourceRow = (await database.database.query(
+        'source_works',
+        where: 'source_key = ? AND source_id = ?',
+        whereArgs: ['asmr-one', 'card-10'],
+      )).single;
+      expect(stored.title, 'Cached card');
+      expect(stored.coverUrl, 'https://covers.test/main.jpg');
+      expect(stored.thumbnailCoverUrl, 'https://covers.test/240x240.jpg');
+      expect(stored.tags, ['Whispers']);
+      expect(stored.thumbnailBytes, [10, 20, 30, 40]);
+      expect(sourceRow['thumbnail_bytes'], [10, 20, 30, 40]);
+
+      await repository.upsertSourceWork(
+        const SourceWork(
+          sourceKey: 'asmr-one',
+          sourceId: 'card-10',
+          rj: 'RJ00999998',
+          title: 'Updated card title',
+          coverUrl: 'https://covers.test/main.jpg',
+          thumbnailCoverUrl: 'https://covers.test/240x240.jpg',
+          tags: ['Whispers', 'Rain'],
+        ),
+      );
+      final updated = (await repository.getWork('RJ00999998'))!
+          .sourceWorks
+          .single;
+      expect(updated.title, 'Updated card title');
+      expect(updated.thumbnailBytes, [10, 20, 30, 40]);
+    },
+  );
+
+  test('clears only cached card cover blobs', () async {
+    await repository.upsertSourceWork(
+      SourceWork(
+        sourceKey: 'asmr-one',
+        sourceId: 'card-cache',
+        rj: 'RJ00999994',
+        title: 'Cached cover',
+        coverUrl: 'https://covers.test/main.jpg',
+        thumbnailCoverUrl: 'https://covers.test/thumb.jpg',
+        thumbnailBytes: Uint8List.fromList([1, 2, 3]),
+      ),
+    );
+
+    expect(await repository.cachedCardCoverBytes(), 3);
+    expect(await repository.clearCachedCardCovers(), 1);
+    final stored = (await repository.getWork('RJ00999994'))!.sourceWorks.single;
+    expect(stored.thumbnailBytes, isNull);
+    expect(stored.coverUrl, 'https://covers.test/main.jpg');
+    expect(stored.thumbnailCoverUrl, 'https://covers.test/thumb.jpg');
+    expect(await repository.cachedCardCoverBytes(), 0);
+  });
+
+  test(
+    'keeps the complete card cache when a later detail response omits covers',
+    () async {
+      final card = SourceWork(
+        sourceKey: 'asmr-one',
+        sourceId: 'card-partial',
+        rj: 'RJ00999997',
+        title: 'Card before detail',
+        coverUrl: 'https://covers.test/main.jpg',
+        thumbnailCoverUrl: 'https://covers.test/240x240.jpg',
+        metadataJson: '{"circle":"Circle"}',
+        tags: const ['Rain'],
+        thumbnailBytes: Uint8List.fromList([1, 2, 3]),
+      );
+      await repository.upsertSourceWork(card);
+
+      await repository.upsertSourceWork(
+        const SourceWork(
+          sourceKey: 'asmr-one',
+          sourceId: 'card-partial',
+          rj: 'RJ00999997',
+          title: 'Detail without cover',
+          metadataJson: '{"title_only":true}',
+        ),
+      );
+
+      final stored = (await repository.getWork('RJ00999997'))!
+          .sourceWorks
+          .single;
+      expect(stored.title, 'Detail without cover');
+      expect(stored.coverUrl, card.coverUrl);
+      expect(stored.thumbnailCoverUrl, card.thumbnailCoverUrl);
+      expect(stored.thumbnailBytes, [1, 2, 3]);
+    },
+  );
+
+  test(
+    'keeps detailed metadata when a later feed card is less complete',
+    () async {
+      await repository.upsertSourceWork(
+        const SourceWork(
+          sourceKey: 'asmr-one',
+          sourceId: 'detail-10',
+          rj: 'RJ00999995',
+          title: 'Complete detail',
+          metadataJson:
+              '{"circle":"Quiet Circle","language_editions":'
+              '[{"lang":"JPN","workno":"RJ00999995"}],'
+              '"translation_info":{"lang":"CHI_HANT","is_original":false}}',
+          tags: ['Whispers', 'Rain'],
+          duration: Duration(minutes: 12),
+        ),
+      );
+
+      await repository.upsertSourceWork(
+        const SourceWork(
+          sourceKey: 'asmr-one',
+          sourceId: 'detail-10',
+          rj: 'RJ00999995',
+          title: 'Feed card',
+          metadataJson:
+              '{"title":"Feed card","translation_info":{"is_original":false}}',
+          tags: ['Whispers'],
+        ),
+      );
+
+      final stored = (await repository.getWork('RJ00999995'))!
+          .sourceWorks
+          .single;
+      expect(stored.metadataJson, contains('"language_editions"'));
+      expect(stored.metadataJson, contains('"circle":"Quiet Circle"'));
+      expect(stored.metadataJson, contains('"lang":"CHI_HANT"'));
+      expect(stored.tags, ['Whispers']);
+      expect(stored.duration, const Duration(minutes: 12));
+      expect(stored.title, 'Feed card');
+    },
+  );
+
+  test('an old image callback cannot replace a newer card cover', () async {
+    await repository.upsertSourceWork(
+      const SourceWork(
+        sourceKey: 'eara',
+        sourceId: 'card-race',
+        rj: 'RJ00999996',
+        title: 'Latest card',
+        coverUrl: 'https://covers.test/new.jpg',
+      ),
+    );
+
+    final accepted = await repository.persistCardCoverBytes(
+      sourceKey: 'eara',
+      sourceId: 'card-race',
+      cardCoverUrl: 'https://covers.test/old.jpg',
+      bytes: Uint8List.fromList([9, 9, 9]),
+    );
+    expect(accepted, isFalse);
+    final stored = (await repository.getWork('RJ00999996'))!.sourceWorks.single;
+    expect(stored.thumbnailBytes, isNull);
+  });
+
+  test('does not rewrite identical cached card cover bytes', () async {
+    await repository.upsertSourceWork(
+      const SourceWork(
+        sourceKey: 'eara',
+        sourceId: 'card-identical-bytes',
+        rj: 'RJ00999994',
+        title: 'Cached cover',
+        coverUrl: 'https://covers.test/card.jpg',
+      ),
+    );
+    final bytes = Uint8List.fromList([3, 5, 8, 13]);
+
+    await repository.persistCardCoverBytes(
+      sourceKey: 'eara',
+      sourceId: 'card-identical-bytes',
+      cardCoverUrl: 'https://covers.test/card.jpg',
+      bytes: bytes,
+    );
+    final before = await database.database.rawQuery(
+      'SELECT total_changes() AS changes',
+    );
+    await repository.persistCardCoverBytes(
+      sourceKey: 'eara',
+      sourceId: 'card-identical-bytes',
+      cardCoverUrl: 'https://covers.test/card.jpg',
+      bytes: Uint8List.fromList(bytes),
+    );
+    final after = await database.database.rawQuery(
+      'SELECT total_changes() AS changes',
+    );
+
+    expect(after.single['changes'], before.single['changes']);
+  });
+
+  test('changing the cover URL invalidates the old thumbnail bytes', () async {
+    await repository.upsertSourceWork(
+      SourceWork(
+        sourceKey: 'asmr-one',
+        sourceId: 'card-url-change',
+        rj: 'RJ00999995',
+        title: 'Old cover',
+        coverUrl: 'https://covers.test/old-main.jpg',
+        thumbnailCoverUrl: 'https://covers.test/old-thumb.jpg',
+        thumbnailBytes: Uint8List.fromList([4, 5, 6]),
+      ),
+    );
+    await repository.upsertSourceWork(
+      const SourceWork(
+        sourceKey: 'asmr-one',
+        sourceId: 'card-url-change',
+        rj: 'RJ00999995',
+        title: 'New cover',
+        coverUrl: 'https://covers.test/new-main.jpg',
+      ),
+    );
+
+    final stored = (await repository.getWork('RJ00999995'))!.sourceWorks.single;
+    expect(stored.coverUrl, 'https://covers.test/new-main.jpg');
+    expect(stored.thumbnailCoverUrl, isNull);
+    expect(stored.thumbnailBytes, isNull);
+  });
+
+  test(
+    'adds encountered ASMR.ONE tags, circles, and voices to local terms',
+    () async {
+      await repository.upsertSourceWork(
+        const SourceWork(
+          sourceKey: 'asmr-one',
+          sourceId: '101',
+          rj: 'RJ001234',
+          title: 'Catalog terms',
+          tags: ['Whispers', 'Sleep'],
+          metadataJson: '{"circle":"Quiet Circle","vas":["Voice A","Voice B"]}',
+        ),
+      );
+      await repository.upsertSourceWork(
+        const SourceWork(
+          sourceKey: 'asmr-one',
+          sourceId: '102',
+          rj: 'RJ001235',
+          title: 'Repeated term',
+          tags: ['whispers'],
+          metadataJson: '{"circle":"Quiet Circle"}',
+        ),
+      );
+
+      expect(
+        await repository.suggestCatalogTerms(
+          sourceKey: 'asmr-one',
+          kind: CatalogTermKind.tag,
+          query: 'wh',
+        ),
+        ['Whispers'],
+      );
+      expect(
+        await repository.suggestCatalogTerms(
+          sourceKey: 'asmr-one',
+          kind: CatalogTermKind.circle,
+          query: 'quiet',
+        ),
+        ['Quiet Circle'],
+      );
+      expect(
+        await repository.suggestCatalogTerms(
+          sourceKey: 'asmr-one',
+          kind: CatalogTermKind.voiceActor,
+          query: 'voice',
+        ),
+        ['Voice A', 'Voice B'],
+      );
+      expect(
+        await repository.suggestCatalogTerms(
+          sourceKey: 'asmr-one',
+          kind: CatalogTermKind.tag,
+          query: 'pers',
+        ),
+        ['Whispers'],
+      );
+    },
+  );
+
+  test(
+    'stores localized catalog names with source IDs and future mappings',
+    () async {
+      final syncedAt = DateTime.now().toUtc();
+      await repository.upsertCatalogTermCatalog(
+        sourceKey: 'asmr-one',
+        syncedAt: syncedAt,
+        termsByKind: {
+          CatalogTermKind.tag: const [
+            CatalogTermRecord(
+              sourceKey: 'asmr-one',
+              kind: CatalogTermKind.tag,
+              sourceTermId: '509',
+              names: [
+                CatalogTermName(locale: 'ja', value: '3D作品'),
+                CatalogTermName(locale: 'zh-Hans', value: '3D作品'),
+                CatalogTermName(locale: 'en', value: '3D Works'),
+              ],
+            ),
+          ],
+          CatalogTermKind.circle: const [
+            CatalogTermRecord(
+              sourceKey: 'asmr-one',
+              kind: CatalogTermKind.circle,
+              sourceTermId: '37739',
+              names: [CatalogTermName(locale: 'romaji', value: '072LABO')],
+            ),
+          ],
+          CatalogTermKind.voiceActor: const [
+            CatalogTermRecord(
+              sourceKey: 'asmr-one',
+              kind: CatalogTermKind.voiceActor,
+              sourceTermId: 'voice-id',
+              names: [
+                CatalogTermName(locale: 'ja', value: '夜見ねむ'),
+                CatalogTermName(locale: 'zh-Hans', value: '夜见眠'),
+                CatalogTermName(locale: 'en', value: 'Yorumi Nemu'),
+              ],
+            ),
+          ],
+        },
+      );
+
+      expect(
+        await repository.suggestCatalogTerms(
+          sourceKey: 'asmr-one',
+          kind: CatalogTermKind.tag,
+          query: 'works',
+        ),
+        ['3D Works'],
+      );
+      expect(
+        await repository.suggestCatalogTerms(
+          sourceKey: 'asmr-one',
+          kind: CatalogTermKind.tag,
+          query: '作品',
+        ),
+        ['3D作品'],
+      );
+      expect(
+        await repository.suggestCatalogTerms(
+          sourceKey: 'asmr-one',
+          kind: CatalogTermKind.circle,
+          query: 'labo',
+        ),
+        ['072LABO'],
+      );
+      expect(
+        await repository.suggestCatalogTerms(
+          sourceKey: 'asmr-one',
+          kind: CatalogTermKind.voiceActor,
+          query: '夜见',
+        ),
+        ['夜见眠'],
+      );
+      expect(
+        await repository.catalogTermsNeedRefresh(sourceKey: 'asmr-one'),
+        isFalse,
+      );
+      final localizedRows = await database.database.query(
+        'catalog_term_entity_names',
+        where: 'source_key = ? AND term_type = ? AND source_term_id = ?',
+        whereArgs: ['asmr-one', 'tag', '509'],
+        orderBy: 'locale',
+      );
+      expect(
+        localizedRows.map((row) => '${row['locale']}:${row['display_value']}'),
+        containsAll(['en:3D Works', 'ja:3D作品', 'zh-Hans:3D作品']),
+      );
+
+      await repository.upsertCatalogTermCatalog(
+        sourceKey: 'japanese-asmr',
+        termsByKind: {
+          CatalogTermKind.tag: const [
+            CatalogTermRecord(
+              sourceKey: 'japanese-asmr',
+              kind: CatalogTermKind.tag,
+              sourceTermId: 'tag-3d',
+              names: [CatalogTermName(locale: 'en', value: '3D Works')],
+            ),
+          ],
+          CatalogTermKind.circle: const [],
+          CatalogTermKind.voiceActor: const [],
+        },
+      );
+      await repository.linkCatalogTermEntities(
+        sourceKey: 'asmr-one',
+        kind: CatalogTermKind.tag,
+        sourceTermId: '509',
+        targetSourceKey: 'japanese-asmr',
+        targetKind: CatalogTermKind.tag,
+        targetSourceTermId: 'tag-3d',
+      );
+      expect(
+        await database.database.query('catalog_term_mappings'),
+        hasLength(1),
+      );
+    },
+  );
+
+  test(
+    'catalog suggestion query uses its order index without a temp sort',
+    () async {
+      final plan = await database.database.rawQuery(
+        '''
+      EXPLAIN QUERY PLAN
+      SELECT display_value
+      FROM catalog_terms
+      WHERE source_key = ? AND term_type = ? AND normalized_value LIKE ?
+      ORDER BY display_value COLLATE NOCASE
+      LIMIT 12
+      ''',
+        ['asmr-one', 'tag', '%voice%'],
+      );
+      final details = plan.map((row) => '${row['detail']}').join(' ');
+      expect(details, contains('idx_catalog_terms_suggest_order'));
+      expect(details, isNot(contains('TEMP B-TREE')));
+    },
+  );
 
   test('merges distinct source IDs under one normalized RJ', () async {
     await repository.upsertSourceWork(
@@ -442,7 +1091,15 @@ void main() {
         fileDatabase = openedDatabase;
         final fileRepository = WorkRepository(database: openedDatabase);
         await fileRepository.upsertSourceWork(
-          sourceWork(sourceKey: 'asmr-one', sourceId: '101'),
+          SourceWork(
+            sourceKey: 'asmr-one',
+            sourceId: '101',
+            rj: 'RJ001234',
+            title: 'A quiet evening',
+            coverUrl: 'https://example.test/cover.jpg',
+            thumbnailCoverUrl: 'https://example.test/thumb.jpg',
+            thumbnailBytes: Uint8List.fromList([1, 3, 5, 7]),
+          ),
         );
         await fileRepository.setFavorite('RJ001234', true);
         final savedAt = DateTime.utc(2026, 12, 17, 3);
@@ -469,6 +1126,13 @@ void main() {
         expect(
           (await reopenedRepository.getWork('RJ001234'))!.isFavorite,
           isTrue,
+        );
+        expect(
+          (await reopenedRepository.getWork('RJ001234'))!
+              .sourceWorks
+              .single
+              .thumbnailBytes,
+          [1, 3, 5, 7],
         );
         final playback = await reopenedRepository.getPlaybackState('RJ001234');
         expect(playback!.position, const Duration(seconds: 91));
@@ -576,6 +1240,10 @@ void main() {
       );
       expect(workColumns.map((row) => row['name']), contains('tags_json'));
       expect(workColumns.map((row) => row['name']), contains('duration_ms'));
+      expect(
+        workColumns.map((row) => row['name']),
+        containsAll(['thumbnail_cover_url', 'thumbnail_bytes']),
+      );
       expect(trackColumns.map((row) => row['name']), contains('mime_type'));
       expect(
         trackColumns.map((row) => row['name']),

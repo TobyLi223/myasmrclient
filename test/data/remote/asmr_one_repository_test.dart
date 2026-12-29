@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:asmr_client/data/remote/asmr_one_repository.dart';
+import 'package:asmr_client/domain/catalog_term.dart';
 import 'package:asmr_client/domain/catalog_filters.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -65,91 +66,225 @@ void main() {
       expect(session.user['name'], 'listener');
     });
 
-    test('lists account reviews with Kikoeru sorting and progress filters', () async {
-      late http.Request sent;
-      final repository = AsmrOneRepository(
-        baseUri: Uri.parse('https://api.test'),
-        client: MockClient((request) async {
-          sent = request;
-          return http.Response(
-            jsonEncode({
-              'works': [
+    test(
+      'loads localized tags, circles, and voice actors by source ID',
+      () async {
+        final requests = <http.Request>[];
+        final repository = AsmrOneRepository(
+          baseUri: Uri.parse('https://api.test'),
+          client: MockClient((request) async {
+            requests.add(request);
+            final body = switch (request.url.path) {
+              '/api/tags' => [
                 {
-                  'id': 17,
-                  'original_workno': 'RJ001234',
-                  'title': 'Reviewed work',
-                  'userRating': 4,
-                  'review_text': 'A lovely recording.',
-                  'progress': 'listening',
+                  'id': 509,
+                  'name': '3D作品',
+                  'i18n': {
+                    'en-us': {'name': '3D Works'},
+                    'ja-jp': {'name': '3D作品'},
+                    'zh-cn': {'name': '3D作品'},
+                  },
                 },
               ],
-              'pagination': {
-                'currentPage': 2,
-                'pageSize': 12,
-                'totalCount': 25,
-              },
-            }),
-            200,
-          );
-        }),
-      );
+              '/api/circles' => [
+                {'id': 37739, 'name': '072LABO', 'i18n': {}},
+              ],
+              '/api/vas' => [
+                {
+                  'id': 'voice-id',
+                  'name': 'Yorumi Nemu',
+                  'i18n': {
+                    'en-us': {'name': 'Yorumi Nemu'},
+                    'ja-jp': {'name': '夜見ねむ'},
+                    'zh-cn': {'name': '夜见眠'},
+                  },
+                },
+              ],
+              _ => throw StateError('Unexpected path ${request.url.path}'),
+            };
+            return http.Response.bytes(
+              utf8.encode(jsonEncode(body)),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }),
+        );
 
-      final page = await repository.listReviews(
-        'session-token',
-        order: 'userRating',
-        sort: 'desc',
-        page: 2,
-        filter: 'listening',
-      );
+        final tags = await repository.listCatalogTerms(
+          'catalog-token',
+          CatalogTermKind.tag,
+        );
+        final circles = await repository.listCatalogTerms(
+          'catalog-token',
+          CatalogTermKind.circle,
+        );
+        final voices = await repository.listCatalogTerms(
+          'catalog-token',
+          CatalogTermKind.voiceActor,
+        );
 
-      expect(sent.method, 'GET');
-      expect(sent.url.path, '/api/review');
-      expect(sent.url.queryParameters, {
-        'order': 'userRating',
-        'sort': 'desc',
-        'page': '2',
-        'filter': 'listening',
-      });
-      expect(sent.headers['authorization'], 'Bearer session-token');
-      expect(page.page, 2);
-      expect(page.pageSize, 12);
-      expect(page.totalCount, 25);
-      expect(page.items.single.sourceId, '17');
-      expect(page.items.single.metadataJson, contains('"review_text"'));
-    });
+        expect(requests.map((request) => request.url.path), [
+          '/api/tags',
+          '/api/circles',
+          '/api/vas',
+        ]);
+        expect(
+          requests.every(
+            (request) =>
+                request.headers['authorization'] == 'Bearer catalog-token',
+          ),
+          isTrue,
+        );
+        expect(tags.single.sourceTermId, '509');
+        expect(
+          tags.single.names.map((name) => (name.locale, name.value)),
+          containsAll([
+            ('en', '3D Works'),
+            ('ja', '3D作品'),
+            ('zh-Hans', '3D作品'),
+          ]),
+        );
+        expect(circles.single.sourceTermId, '37739');
+        expect(
+          circles.single.names,
+          contains(
+            isA<CatalogTermName>()
+                .having((name) => name.locale, 'locale', 'romaji')
+                .having((name) => name.value, 'value', '072LABO'),
+          ),
+        );
+        expect(voices.single.sourceTermId, 'voice-id');
+        expect(
+          voices.single.names.map((name) => (name.locale, name.value)),
+          containsAll([
+            ('en', 'Yorumi Nemu'),
+            ('ja', '夜見ねむ'),
+            ('zh-Hans', '夜见眠'),
+          ]),
+        );
+      },
+    );
 
-    test('saves and deletes an account review with the web API contract', () async {
-      final requests = <http.Request>[];
+    test('filters known search syntax without dropping other dollar-prefixed names', () async {
       final repository = AsmrOneRepository(
         baseUri: Uri.parse('https://api.test'),
         client: MockClient((request) async {
-          requests.add(request);
-          return http.Response('{}', 200);
+          final body = switch (request.url.path) {
+            '/api/tags' => [
+              {'id': 1, 'name': r'$age:general$'},
+              {'id': 2, 'name': r'$-age:adult$'},
+              {'id': 3, 'name': r'$-duration:60$'},
+              {'id': 4, 'name': r'$limited edition$'},
+              {'id': 5, 'name': 'Whispers'},
+            ],
+            _ => <Map<String, dynamic>>[],
+          };
+          return http.Response(jsonEncode(body), 200);
         }),
       );
 
-      await repository.saveReview(
-        'session-token',
-        workId: 17,
-        rating: 4,
-        reviewText: 'A lovely recording.',
-        progress: 'listening',
+      final terms = await repository.listCatalogTerms(
+        'catalog-token',
+        CatalogTermKind.tag,
       );
-      await repository.deleteReview('session-token', workId: 17);
 
-      expect(requests[0].method, 'PUT');
-      expect(requests[0].url.path, '/api/review');
-      expect(requests[0].headers['authorization'], 'Bearer session-token');
-      expect(jsonDecode(requests[0].body), {
-        'work_id': 17,
-        'rating': 4,
-        'review_text': 'A lovely recording.',
-        'progress': 'listening',
-      });
-      expect(requests[1].method, 'DELETE');
-      expect(requests[1].url.path, '/api/review');
-      expect(requests[1].url.queryParameters, {'work_id': '17'});
+      expect(
+        terms.map((term) => (term.sourceTermId, term.names.single.value)),
+        [('4', r'$limited edition$'), ('5', 'Whispers')],
+      );
     });
+
+    test(
+      'lists account reviews with Kikoeru sorting and progress filters',
+      () async {
+        late http.Request sent;
+        final repository = AsmrOneRepository(
+          baseUri: Uri.parse('https://api.test'),
+          client: MockClient((request) async {
+            sent = request;
+            return http.Response(
+              jsonEncode({
+                'works': [
+                  {
+                    'id': 17,
+                    'original_workno': 'RJ001234',
+                    'title': 'Reviewed work',
+                    'userRating': 4,
+                    'review_text': 'A lovely recording.',
+                    'progress': 'listening',
+                  },
+                ],
+                'pagination': {
+                  'currentPage': 2,
+                  'pageSize': 12,
+                  'totalCount': 25,
+                },
+              }),
+              200,
+            );
+          }),
+        );
+
+        final page = await repository.listReviews(
+          'session-token',
+          order: 'userRating',
+          sort: 'desc',
+          page: 2,
+          filter: 'listening',
+        );
+
+        expect(sent.method, 'GET');
+        expect(sent.url.path, '/api/review');
+        expect(sent.url.queryParameters, {
+          'order': 'userRating',
+          'sort': 'desc',
+          'page': '2',
+          'filter': 'listening',
+        });
+        expect(sent.headers['authorization'], 'Bearer session-token');
+        expect(page.page, 2);
+        expect(page.pageSize, 12);
+        expect(page.totalCount, 25);
+        expect(page.items.single.sourceId, '17');
+        expect(page.items.single.metadataJson, contains('"review_text"'));
+      },
+    );
+
+    test(
+      'saves and deletes an account review with the web API contract',
+      () async {
+        final requests = <http.Request>[];
+        final repository = AsmrOneRepository(
+          baseUri: Uri.parse('https://api.test'),
+          client: MockClient((request) async {
+            requests.add(request);
+            return http.Response('{}', 200);
+          }),
+        );
+
+        await repository.saveReview(
+          'session-token',
+          workId: 17,
+          rating: 4,
+          reviewText: 'A lovely recording.',
+          progress: 'listening',
+        );
+        await repository.deleteReview('session-token', workId: 17);
+
+        expect(requests[0].method, 'PUT');
+        expect(requests[0].url.path, '/api/review');
+        expect(requests[0].headers['authorization'], 'Bearer session-token');
+        expect(jsonDecode(requests[0].body), {
+          'work_id': 17,
+          'rating': 4,
+          'review_text': 'A lovely recording.',
+          'progress': 'listening',
+        });
+        expect(requests[1].method, 'DELETE');
+        expect(requests[1].url.path, '/api/review');
+        expect(requests[1].url.queryParameters, {'work_id': '17'});
+      },
+    );
 
     test('exports an account review group into a playlist', () async {
       late http.Request sent;
@@ -209,8 +344,10 @@ void main() {
                   {
                     'id': 17,
                     'source_id': 'rj001234',
-                    'original_workno': 'RJ001234',
+                    'original_workno': 'RJ009999',
                     'title': 'Rainy Evening',
+                    'mainCoverUrl': '/covers/17-main.jpg',
+                    'thumbnailCoverUrl': '/covers/17-240x240.jpg',
                     'main_cover_url_small': '/covers/17.jpg',
                     'tags': [
                       {'name': 'Whispers', 'id': 1},
@@ -251,12 +388,46 @@ void main() {
         expect(page.items.single.sourceKey, 'asmr-one');
         expect(page.items.single.sourceId, '17');
         expect(page.items.single.rj, 'RJ001234');
-        expect(page.items.single.coverUrl, 'https://api.test/covers/17.jpg');
+        expect(
+          page.items.single.coverUrl,
+          'https://api.test/covers/17-main.jpg',
+        );
+        expect(
+          page.items.single.thumbnailCoverUrl,
+          'https://api.test/covers/17-240x240.jpg',
+        );
         expect(page.items.single.tags, ['Whispers', 'Sleep']);
         expect(page.items.single.duration, const Duration(hours: 1));
         expect(page.items.single.metadataJson, contains('"id":17'));
       },
     );
+
+    test('uses main_cover_url_small as the card cover when no thumbnail alias exists', () async {
+      final repository = AsmrOneRepository(
+        baseUri: Uri.parse('https://api.test'),
+        client: MockClient(
+          (_) async => http.Response(
+            '{"works":[{"id":17,"source_id":"RJ001234",'
+            '"mainCoverUrl":"/covers/17-main.jpg",'
+            '"main_cover_url_small":"/covers/17-small.jpg"}],'
+            '"pagination":{"currentPage":1,"pageSize":20,"totalCount":1}}',
+            200,
+          ),
+        ),
+      );
+
+      final page = await repository.listPublicWorks();
+
+      expect(page.items.single.coverUrl, 'https://api.test/covers/17-main.jpg');
+      expect(
+        page.items.single.thumbnailCoverUrl,
+        'https://api.test/covers/17-small.jpg',
+      );
+      expect(
+        page.items.single.cardCoverUrl,
+        page.items.single.thumbnailCoverUrl,
+      );
+    });
 
     test(
       'treats ASMR.ONE duration as seconds and leaves zero or missing unknown',
@@ -725,13 +896,15 @@ void main() {
           baseUri: Uri.parse('https://api.test'),
           client: MockClient((request) async {
             requests.add(request);
-            if (request.url.path == '/api/search/rain')
+            if (request.url.path == '/api/search/rain') {
               return http.Response('{"works":[]}', 200);
-            if (request.url.path == '/api/work/17')
+            }
+            if (request.url.path == '/api/work/17') {
               return http.Response(
                 '{"id":17,"original_workno":"RJ001234","title":"Rain"}',
                 200,
               );
+            }
             return http.Response('[]', 200);
           }),
         );
@@ -744,6 +917,60 @@ void main() {
           ),
           everyElement(isFalse),
         );
+      },
+    );
+
+    test(
+      'retries public work details without an expired authorization token',
+      () async {
+        final requests = <http.Request>[];
+        final repository = AsmrOneRepository(
+          baseUri: Uri.parse('https://api.test'),
+          client: MockClient((request) async {
+            requests.add(request);
+            if (request.headers.containsKey('authorization')) {
+              return http.Response('expired', 401);
+            }
+            return http.Response(
+              '{"id":17,"source_id":"RJ001234","title":"Rain"}',
+              200,
+            );
+          }),
+        );
+
+        final work = await repository.getWork('expired-token', '17');
+
+        expect(work.rj, 'RJ001234');
+        expect(requests, hasLength(2));
+        expect(requests.first.headers['authorization'], 'Bearer expired-token');
+        expect(requests.last.headers.containsKey('authorization'), isFalse);
+      },
+    );
+
+    test(
+      'retries public tracks without an expired authorization token',
+      () async {
+        final requests = <http.Request>[];
+        final repository = AsmrOneRepository(
+          baseUri: Uri.parse('https://api.test'),
+          client: MockClient((request) async {
+            requests.add(request);
+            if (request.headers.containsKey('authorization')) {
+              return http.Response('expired', 403);
+            }
+            return http.Response(
+              '[{"title":"Voice.mp3","type":"audio","streamUrl":"https://media.test/voice.mp3"}]',
+              200,
+            );
+          }),
+        );
+
+        final tracks = await repository.getTracks('expired-token', '17');
+
+        expect(tracks.single.title, 'Voice.mp3');
+        expect(requests, hasLength(2));
+        expect(requests.first.headers['authorization'], 'Bearer expired-token');
+        expect(requests.last.headers.containsKey('authorization'), isFalse);
       },
     );
 

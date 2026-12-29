@@ -1,14 +1,19 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
+import '../../app/developer_log.dart';
 import '../../data/local/work_repository.dart';
 import '../../domain/saved_collection.dart';
 import '../../domain/saved_work_options.dart';
 import '../../domain/work.dart';
 
 class LibraryController extends ChangeNotifier {
-  LibraryController({required this.works});
+  LibraryController({required this.works, this.developerLogs});
   final WorkRepository works;
+  final DeveloperLogService? developerLogs;
   List<Work> library = const [];
+  Map<String, Work> _libraryByRj = const {};
   List<Work> saved = const [];
   List<Work> reviewed = const [];
   List<SavedCollection> savedCollections = const [];
@@ -24,22 +29,50 @@ class LibraryController extends ChangeNotifier {
   bool isLoading = false;
   String? error;
 
+  Work? libraryWorkByRj(String rj) => _libraryByRj[rj];
+
   Future<void> load() async {
+    final stopwatch = Stopwatch()..start();
+    unawaited(developerLogs?.record('本地资料库加载开始').catchError((_) {}));
     isLoading = true;
     error = null;
     notifyListeners();
     try {
       library = await works.listLibrary();
+      _libraryByRj = {for (final work in library) work.rj: work};
       await _loadSaved();
-    } catch (e) {
+    } catch (e, stackTrace) {
       error = '无法加载本地作品，请稍后重试';
+      unawaited(
+        developerLogs
+            ?.record(
+              '本地资料库加载失败 errorType=${e.runtimeType}',
+              level: DeveloperLogLevel.warning,
+              error: e,
+              stackTrace: stackTrace,
+            )
+            .catchError((_) {}),
+      );
     } finally {
       isLoading = false;
+      unawaited(
+        developerLogs
+            ?.record(
+              '本地资料库加载完成 works=${library.length} '
+              'saved=$totalSavedCount elapsedMs=${stopwatch.elapsedMilliseconds}',
+            )
+            .catchError((_) {}),
+      );
       notifyListeners();
     }
   }
 
   Future<void> setFavorite(String rj, bool favorite) async {
+    unawaited(
+      developerLogs
+          ?.record('本地收藏更新 isFavorite=$favorite rj=$rj')
+          .catchError((_) {}),
+    );
     await works.setFavorite(rj, favorite);
     await load();
   }
@@ -120,15 +153,34 @@ class LibraryController extends ChangeNotifier {
   }
 
   Future<void> reloadSaved() async {
+    final stopwatch = Stopwatch()..start();
     isLoading = true;
     error = null;
     notifyListeners();
     try {
       await _loadSaved();
-    } catch (e) {
+    } catch (e, stackTrace) {
       error = '无法加载本地收藏，请稍后重试';
+      unawaited(
+        developerLogs
+            ?.record(
+              '本地收藏刷新失败 errorType=${e.runtimeType}',
+              level: DeveloperLogLevel.warning,
+              error: e,
+              stackTrace: stackTrace,
+            )
+            .catchError((_) {}),
+      );
     } finally {
       isLoading = false;
+      unawaited(
+        developerLogs
+            ?.record(
+              '本地收藏刷新完成 saved=$totalSavedCount '
+              'elapsedMs=${stopwatch.elapsedMilliseconds}',
+            )
+            .catchError((_) {}),
+      );
       notifyListeners();
     }
   }

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
+import '../../data/remote/app_http_client.dart';
 import '../../data/remote/api_http_client.dart';
 import '../../domain/media_kind.dart';
 import '../../domain/track_node.dart';
@@ -33,7 +34,9 @@ bool isTextDocumentTrack(TrackNode track) {
 /// Android keeps this under `Android/data/<package>/files/ASMR_Client_Downloads`.
 Future<File> downloadMediaFile(
   TrackNode track, {
+  String? sourceKey,
   Map<String, String> headers = const {},
+  http.Client? client,
 }) async {
   final rawUrl = track.downloadUrl ?? track.streamUrl;
   if (rawUrl == null || rawUrl.trim().isEmpty) {
@@ -44,11 +47,15 @@ Future<File> downloadMediaFile(
     throw const FormatException('文件地址无效');
   }
 
-  final client = ApiTimeoutClient(http.Client());
+  final ownsClient = client == null;
+  final timeoutClient = ApiTimeoutClient(client ?? createAppHttpClient());
   final request = http.Request('GET', uri)
-    ..headers.addAll({...mediaRequestHeaders(uri), ...headers});
+    ..headers.addAll({
+      ...mediaRequestHeaders(uri, sourceKey: sourceKey),
+      ...headers,
+    });
   try {
-    final response = await client.send(request);
+    final response = await timeoutClient.send(request);
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw HttpException('服务器返回 ${response.statusCode}', uri: uri);
     }
@@ -74,7 +81,7 @@ Future<File> downloadMediaFile(
     await sink.close();
     return file;
   } finally {
-    client.close();
+    if (ownsClient) timeoutClient.close();
   }
 }
 

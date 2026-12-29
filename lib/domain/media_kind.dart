@@ -1,22 +1,60 @@
 import 'dart:convert';
 
+import 'japanese_asmr_entry.dart';
 import 'media_auth_policy.dart';
 import 'source_host_policy.dart';
 import 'track_node.dart';
 
 enum MediaKind { audio, video, image, folder, unknown }
 
-Map<String, String> mediaRequestHeaders(Uri uri) =>
-    isJapaneseAsmrRefererHost(uri)
-    ? const {'Referer': 'https://japaneseasmr.com/'}
-    : const {};
+Map<String, String> mediaRequestHeaders(Uri uri, {String? sourceKey}) {
+  final useJapaneseAsmrReferer =
+      sourceKey == japaneseAsmrSourceKey && isJapaneseAsmrRefererHost(uri);
+  final useEaraSharedMediaReferer =
+      sourceKey == 'eara' &&
+      isJapaneseAsmrSharedMediaHost(uri) &&
+      (_hasAudioMediaExtension(uri.path) || _hasImageMediaExtension(uri.path));
+  return useJapaneseAsmrReferer || useEaraSharedMediaReferer
+      ? const {'Referer': 'https://japaneseasmr.com/'}
+      : const {};
+}
+
+bool _hasAudioMediaExtension(String path) {
+  final normalized = path.toLowerCase();
+  return const {
+    '.m3u8',
+    '.mp3',
+    '.m4a',
+    '.aac',
+    '.ogg',
+    '.opus',
+    '.wav',
+    '.flac',
+    '.wma',
+  }.any(normalized.endsWith);
+}
+
+bool _hasImageMediaExtension(String path) {
+  final normalized = path.toLowerCase();
+  return const {
+    '.jpg',
+    '.jpeg',
+    '.png',
+    '.gif',
+    '.webp',
+    '.bmp',
+    '.avif',
+  }.any(normalized.endsWith);
+}
 
 Map<String, String> imageRequestHeaders(
   Uri uri, {
   String? sourceKey,
   Map<String, String> suppliedHeaders = const {},
 }) {
-  final headers = <String, String>{...mediaRequestHeaders(uri)};
+  final headers = <String, String>{
+    ...mediaRequestHeaders(uri, sourceKey: sourceKey),
+  };
   for (final entry in suppliedHeaders.entries) {
     final name = entry.key.toLowerCase().trim();
     if (name == 'authorization') {

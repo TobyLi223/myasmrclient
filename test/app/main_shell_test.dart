@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:asmr_client/app/route_names.dart';
 import 'package:asmr_client/app/main_shell.dart';
+import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -12,8 +13,8 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: MainShell()));
 
     expect(
-      tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
-      0,
+      find.byKey(const ValueKey('navigation-indicator-主页')),
+      findsOneWidget,
     );
     expect(find.text('信息流暂不可用'), findsOneWidget);
     expect(find.byKey(const ValueKey('mini-player-slot')), findsOneWidget);
@@ -31,10 +32,18 @@ void main() {
 
     await tester.tap(find.byKey(const ValueKey('navigation-收藏')));
     await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('navigation-indicator-收藏')),
+      findsOneWidget,
+    );
     expect(find.text('还没有收藏的作品'), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey('navigation-设置')));
     await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('navigation-indicator-设置')),
+      findsOneWidget,
+    );
     expect(find.byKey(const ValueKey('navigation-设置')), findsOneWidget);
     expect(find.byKey(const ValueKey('mini-player-slot')), findsNothing);
   });
@@ -49,28 +58,77 @@ void main() {
     await tester.drag(pages, const Offset(-520, 0));
     await tester.pumpAndSettle();
     expect(
-      tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
-      1,
+      find.byKey(const ValueKey('navigation-indicator-收藏')),
+      findsOneWidget,
     );
     expect(find.text('还没有收藏的作品'), findsOneWidget);
 
     await tester.drag(pages, const Offset(-520, 0));
     await tester.pumpAndSettle();
     expect(
-      tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
-      2,
-    );
-    expect(
-      tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
-      2,
+      find.byKey(const ValueKey('navigation-indicator-设置')),
+      findsOneWidget,
     );
 
     await tester.drag(pages, const Offset(520, 0));
     await tester.pumpAndSettle();
     expect(
-      tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
-      1,
+      find.byKey(const ValueKey('navigation-indicator-收藏')),
+      findsOneWidget,
     );
+  });
+
+  testWidgets('tapping settings never selects an intermediate tab', (
+    tester,
+  ) async {
+    await tester.pumpWidget(const MaterialApp(home: MainShell()));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('navigation-设置')));
+    await tester.pump();
+    for (var frame = 0; frame < 6; frame++) {
+      await tester.pump(const Duration(milliseconds: 40));
+      expect(
+        find.byKey(const ValueKey('navigation-indicator-设置')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('mini-player-slot')), findsNothing);
+    }
+    expect(
+      find.byKey(const ValueKey('settings-list')).hitTestable(),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('press feedback does not repaint the rest of the shell', (
+    tester,
+  ) async {
+    var shellPaints = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RepaintBoundary(
+          child: _PaintCounter(
+            onPaint: () => shellPaints++,
+            child: const MainShell(),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    shellPaints = 0;
+
+    final press = await tester.startGesture(
+      tester.getCenter(find.byKey(const ValueKey('navigation-主页'))),
+    );
+    await tester.pump();
+    shellPaints = 0;
+    await tester.pump(const Duration(milliseconds: 80));
+    final pressedPaints = shellPaints;
+    await press.up();
+    await tester.pumpAndSettle();
+
+    expect(pressedPaints, lessThanOrEqualTo(1));
+    expect(shellPaints, lessThanOrEqualTo(1));
   });
 
   testWidgets('removed settings options are absent', (tester) async {
@@ -91,19 +149,26 @@ void main() {
 
       final dock = find.byKey(const ValueKey('navigation-dock'));
       void expectIconsAligned(List<IconData> icons) {
-        final dockTop = tester.getTopLeft(dock).dy;
-        final centerYs = [
+        final dockRect = tester.getRect(dock);
+        final iconRects = [
           for (final iconData in icons)
-            tester
-                .getRect(
-                  find.descendant(of: dock, matching: find.byIcon(iconData)),
-                )
-                .center
-                .dy,
+            tester.getRect(
+              find.descendant(of: dock, matching: find.byIcon(iconData)),
+            ),
         ];
+        final centerYs = iconRects.map((rect) => rect.center.dy).toList();
+        final centerXs = iconRects.map((rect) => rect.center.dx).toList();
+        for (final rect in iconRects) {
+          expect(rect.width, closeTo(24, 0.01));
+        }
         expect(centerYs[0], closeTo(centerYs[1], 2));
         expect(centerYs[1], closeTo(centerYs[2], 2));
-        expect(centerYs.first, greaterThanOrEqualTo(dockTop + 25));
+        for (final centerY in centerYs) {
+          expect(centerY, closeTo(dockRect.center.dy, 1));
+        }
+        expect(centerXs[0], lessThan(centerXs[1]));
+        expect(centerXs[1], lessThan(centerXs[2]));
+        expect(centerXs[0] + centerXs[2], closeTo(dockRect.center.dx * 2, 1));
       }
 
       expectIconsAligned([
@@ -125,9 +190,110 @@ void main() {
               ? Icons.settings
               : Icons.settings_outlined,
         ]);
+        final selectedPage = entry.$1 == 'navigation-收藏' ? '收藏' : '设置';
+        expect(
+          find.byKey(ValueKey('navigation-indicator-$selectedPage')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('navigation-indicator-主页')),
+          findsNothing,
+        );
       }
     },
   );
+
+  for (final (width, safeBottom, textScale) in [
+    (280.0, 0.0, 1.0),
+    (320.0, 0.0, 1.0),
+    (360.0, 24.0, 1.5),
+    (430.0, 34.0, 1.0),
+  ]) {
+    testWidgets('45 dp dock stays aligned and tappable at $width dp', (
+      tester,
+    ) async {
+      await tester.binding.setSurfaceSize(Size(width, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              padding: EdgeInsets.only(bottom: safeBottom),
+              textScaler: TextScaler.linear(textScale),
+            ),
+            child: child!,
+          ),
+          home: const MainShell(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final dock = find.byKey(const ValueKey('navigation-dock'));
+      final surface = find.byKey(const ValueKey('navigation-surface'));
+      final surfaceRect = tester.getRect(surface);
+      expect(surfaceRect.height, closeTo(45, 0.01));
+      expect(
+        surfaceRect.center.dy,
+        closeTo(tester.getRect(dock).center.dy, 0.01),
+      );
+      expect(surfaceRect.bottom, lessThanOrEqualTo(800 - safeBottom));
+      final homeIndicator = tester.widget<AnimatedContainer>(
+        find.byKey(const ValueKey('navigation-indicator-主页')),
+      );
+      expect(
+        (homeIndicator.decoration! as BoxDecoration).color,
+        Theme.of(tester.element(dock)).colorScheme.primary
+            .withValues(alpha: 0.56),
+      );
+      expect(
+        (homeIndicator.decoration! as BoxDecoration).borderRadius,
+        BorderRadius.circular(16),
+      );
+
+      for (final (label, iconData) in [
+        ('收藏', Icons.bookmark),
+        ('设置', Icons.settings),
+        ('主页', Icons.library_music),
+      ]) {
+        final target = find.byKey(ValueKey('navigation-$label'));
+        final targetRect = tester.getRect(target);
+        expect(targetRect.height, greaterThanOrEqualTo(48));
+        expect(targetRect.width, greaterThanOrEqualTo(48));
+
+        // The small visual surface must not trim the larger touch target.
+        final touchPoint = Offset(targetRect.center.dx, surfaceRect.bottom + 1);
+        expect(targetRect.contains(touchPoint), isTrue);
+        await tester.tapAt(touchPoint);
+        await tester.pumpAndSettle();
+
+        final selectedCapsule = tester.getRect(
+          find.byKey(ValueKey('navigation-indicator-$label')),
+        );
+        final selectedIcon = tester.getRect(
+          find.descendant(of: dock, matching: find.byIcon(iconData)),
+        );
+        expect(selectedIcon.width, closeTo(24, 0.01));
+        expect(selectedIcon.height, closeTo(24, 0.01));
+        expect(
+          selectedIcon.center.dx,
+          closeTo(selectedCapsule.center.dx, 0.01),
+        );
+        expect(
+          selectedIcon.center.dy,
+          closeTo(selectedCapsule.center.dy, 0.01),
+        );
+        expect(selectedCapsule.center.dy, closeTo(surfaceRect.center.dy, 0.01));
+        expect(selectedCapsule.height, closeTo(32, 0.01));
+        expect(selectedCapsule.width, closeTo(64, 0.01));
+        expect(selectedCapsule.top, greaterThan(surfaceRect.top));
+        expect(selectedCapsule.bottom, lessThan(surfaceRect.bottom));
+        expect(selectedCapsule.left, greaterThan(surfaceRect.left));
+        expect(selectedCapsule.right, lessThan(surfaceRect.right));
+        final layoutException = tester.takeException();
+        expect(layoutException, isNull, reason: '$label: $layoutException');
+      }
+    });
+  }
 
   testWidgets('navigation dock collapses while a work detail route is open', (
     tester,
@@ -151,8 +317,32 @@ void main() {
     final dock = find.byKey(const ValueKey('navigation-dock'));
     expect(tester.getSize(dock).height, 0);
 
-    contentNavigator.pop();
+    expect(find.text('Work detail'), findsOneWidget);
+    await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
+    expect(find.text('Work detail'), findsNothing);
     expect(tester.getSize(dock).height, greaterThan(0));
   });
+}
+
+class _PaintCounter extends SingleChildRenderObjectWidget {
+  const _PaintCounter({required this.onPaint, required super.child});
+
+  final VoidCallback onPaint;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderPaintCounter(onPaint);
+}
+
+class _RenderPaintCounter extends RenderProxyBox {
+  _RenderPaintCounter(this.onPaint);
+
+  final VoidCallback onPaint;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    onPaint();
+    super.paint(context, offset);
+  }
 }

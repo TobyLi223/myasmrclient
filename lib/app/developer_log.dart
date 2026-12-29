@@ -1,11 +1,34 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 
 enum DeveloperLogLevel { info, warning, error }
+
+/// Records an event without allowing logging failures to affect the feature
+/// that is being observed.
+Future<void> recordDeveloperLog(
+  DeveloperLogService? logs,
+  String message, {
+  DeveloperLogLevel level = DeveloperLogLevel.info,
+  Object? error,
+  StackTrace? stackTrace,
+}) async {
+  if (logs == null) return;
+  try {
+    await logs.record(
+      message,
+      level: level,
+      error: error,
+      stackTrace: stackTrace,
+    );
+  } on Object {
+    // Developer logging is best effort and must never break product flows.
+  }
+}
 
 class DeveloperLogEntry {
   const DeveloperLogEntry({
@@ -25,39 +48,83 @@ class DeveloperLogEntry {
   };
 
   factory DeveloperLogEntry.fromJson(Map<String, dynamic> json) {
+    final rawTimestamp = json['timestamp'];
+    final timestamp = rawTimestamp is String
+        ? DateTime.tryParse(rawTimestamp)
+        : null;
+    if (timestamp == null) {
+      throw const FormatException('Invalid developer log timestamp');
+    }
     final levelName = json['level'];
     return DeveloperLogEntry(
-      timestamp: DateTime.parse(json['timestamp'] as String),
+      timestamp: timestamp,
       level: DeveloperLogLevel.values.firstWhere(
         (level) => level.name == levelName,
         orElse: () => DeveloperLogLevel.info,
       ),
-      message: json['message'] as String,
+      message: json['message']?.toString() ?? '',
     );
   }
 }
 
 class DeveloperLogService extends ChangeNotifier {
-  DeveloperLogService({this.file, this.maxEntries = 500})
-    : assert(maxEntries > 0);
+  DeveloperLogService({
+    this.file,
+    this.maxEntries = 500,
+    this.maxBytes = 128 * 1024,
+  }) : assert(maxEntries > 0),
+       assert(maxBytes > 0);
 
   final File? file;
   final int maxEntries;
+  final int maxBytes;
   final List<DeveloperLogEntry> _entries = [];
   bool _loaded = false;
+  Future<void>? _loadFuture;
   Future<void> _writeQueue = Future<void>.value();
+  bool _handlersInstalled = false;
 
   List<DeveloperLogEntry> get entries => List.unmodifiable(_entries);
+  int get currentSizeBytes => _encodedSize(_entries);
 
-  Future<void> load() async {
-    if (_loaded) return;
-    _loaded = true;
+  Future<void> load() {
+    if (_loaded) return Future<void>.value();
+    final pending = _loadFuture;
+    if (pending != null) return pending;
+    final future = _loadInternal();
+    _loadFuture = future;
+    return future.whenComplete(() => _loadFuture = null);
+  }
+
+  Future<void> _loadInternal() async {
     final logFile = file;
-    if (logFile == null || !await logFile.exists()) return;
+    if (logFile == null || !await logFile.exists()) {
+      _loaded = true;
+      return;
+    }
 
     try {
-      final lines = await logFile.readAsLines();
+      final fileLength = await logFile.length();
+      final readFrom = fileLength > maxBytes ? fileLength - maxBytes : 0;
+      final bytes = await logFile
+          .openRead(readFrom)
+          .fold<BytesBuilder>(
+            BytesBuilder(copy: false),
+            (builder, chunk) => builder..add(chunk),
+          )
+          .then((builder) => builder.takeBytes());
+      var firstLineStart = 0;
+      if (readFrom > 0) {
+        final newline = bytes.indexOf(0x0a);
+        firstLineStart = newline < 0 ? bytes.length : newline + 1;
+      }
+      final content = utf8.decode(
+        bytes.sublist(firstLineStart),
+        allowMalformed: true,
+      );
+      final lines = content.split('\n');
       for (final line in lines) {
+        if (line.isEmpty) continue;
         try {
           final decoded = jsonDecode(line);
           if (decoded is Map<String, dynamic>) {
@@ -67,13 +134,14 @@ class DeveloperLogService extends ChangeNotifier {
           // Ignore incomplete records from interrupted writes.
         }
       }
-      if (_entries.length > maxEntries) {
-        _entries.removeRange(0, _entries.length - maxEntries);
-      }
       _entries.setAll(0, _entries.reversed.toList());
+      _trimEntriesToLimits();
+      if (fileLength > maxBytes) await _persist();
     } on FileSystemException {
       // Logging remains available in memory if local storage is unavailable.
+      return;
     }
+    _loaded = true;
   }
 
   Future<void> record(
@@ -99,17 +167,23 @@ class DeveloperLogService extends ChangeNotifier {
         message: boundedMessage,
       ),
     );
-    if (_entries.length > maxEntries) {
-      _entries.removeRange(maxEntries, _entries.length);
-    }
+    _trimEntriesToLimits();
     notifyListeners();
-    await _persist();
+    try {
+      await _persist();
+    } on Object {
+      // A failed disk write must not break callers or future log writes.
+    }
   }
 
   Future<void> clear() async {
     _entries.clear();
     notifyListeners();
-    await _persist();
+    try {
+      await _persist();
+    } on Object {
+      // A failed disk write must not break callers or future log writes.
+    }
   }
 
   String exportText() => _entries
@@ -121,6 +195,8 @@ class DeveloperLogService extends ChangeNotifier {
       .join('\n\n');
 
   void installFlutterErrorHandler() {
+    if (_handlersInstalled) return;
+    _handlersInstalled = true;
     final previousFlutterHandler = FlutterError.onError;
     FlutterError.onError = (details) {
       unawaited(
@@ -179,23 +255,41 @@ class DeveloperLogService extends ChangeNotifier {
     );
   }
 
+  void _trimEntriesToLimits() {
+    if (_entries.length > maxEntries) {
+      _entries.removeRange(maxEntries, _entries.length);
+    }
+    while (_entries.isNotEmpty && _encodedSize(_entries) > maxBytes) {
+      _entries.removeLast();
+    }
+  }
+
+  int _encodedSize(Iterable<DeveloperLogEntry> entries) => entries.fold(
+    0,
+    (total, entry) =>
+        total + utf8.encode(jsonEncode(entry.toJson())).length + 1,
+  );
+
   Future<void> _persist() async {
     final logFile = file;
     if (logFile == null) return;
     final content = _entries.reversed
         .map((entry) => jsonEncode(entry.toJson()))
         .join('\n');
-    _writeQueue = _writeQueue.then((_) async {
-      try {
-        await logFile.parent.create(recursive: true);
-        await logFile.writeAsString(
-          content.isEmpty ? '' : '$content\n',
-          flush: true,
-        );
-      } on FileSystemException {
-        // Keep the in-memory log useful even when storage is read-only.
-      }
-    });
+    _writeQueue = _writeQueue
+        .catchError((_) {})
+        .then((_) async {
+          try {
+            await logFile.parent.create(recursive: true);
+            await logFile.writeAsString(
+              content.isEmpty ? '' : '$content\n',
+              flush: true,
+            );
+          } on FileSystemException {
+            // Keep the in-memory log useful even when storage is read-only.
+          }
+        })
+        .catchError((_) {});
     await _writeQueue;
   }
 }

@@ -9,9 +9,26 @@ android {
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+            all {
+                it.jvmArgs("--add-opens=java.base/jdk.internal.access=ALL-UNNAMED")
+            }
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    packaging {
+        jniLibs {
+            // Compress native libraries in the APK to reduce download size.
+            // Android extracts them at install time, so runtime behavior is unchanged.
+            useLegacyPackaging = true
+        }
     }
 
     defaultConfig {
@@ -30,7 +47,7 @@ android {
         // You can force using the value of versionCode by specifying the `-P force-version-code-ignoring-abi=true`
         // flag during build.
         versionCode = flutter.versionCode
-        versionName = flutter.versionName.replace("-a", "a")
+        versionName = flutter.versionName.replace("-a", "a").replace("-b", "b")
     }
 
     buildTypes {
@@ -50,4 +67,11 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    implementation(project(":media-http"))
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.23.0")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.17")
 }

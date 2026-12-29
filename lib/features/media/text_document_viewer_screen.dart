@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -6,29 +7,37 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
+import '../../app/developer_log.dart';
+import '../../data/remote/app_http_client.dart';
 import '../../data/remote/api_http_client.dart';
 import '../../domain/text_content.dart';
 import '../../domain/media_kind.dart';
 import '../../domain/track_node.dart';
+import 'external_file_export_service.dart';
 import 'media_file_service.dart';
 import '../player/playback_controller.dart';
 import '../player/player_layout.dart';
+import '../settings/translation_service_scope.dart';
 
 class TextDocumentViewerScreen extends StatefulWidget {
   const TextDocumentViewerScreen({
     super.key,
     required this.track,
     this.client,
+    this.sourceKey,
     this.headers = const {},
     this.playback,
+    this.developerLogs,
     this.connectSendTimeout = defaultApiConnectSendTimeout,
     this.receiveTimeout = defaultApiReceiveTimeout,
   });
 
   final TrackNode track;
   final http.Client? client;
+  final String? sourceKey;
   final Map<String, String> headers;
   final PlaybackController? playback;
+  final DeveloperLogService? developerLogs;
   final Duration connectSendTimeout;
   final Duration receiveTimeout;
 
@@ -39,6 +48,9 @@ class TextDocumentViewerScreen extends StatefulWidget {
 
 class _TextDocumentViewerScreenState extends State<TextDocumentViewerScreen> {
   late Future<String> _content;
+  String? _translatedContent;
+  bool _showTranslatedContent = false;
+  bool _translationInProgress = false;
 
   @override
   void initState() {
@@ -47,6 +59,28 @@ class _TextDocumentViewerScreenState extends State<TextDocumentViewerScreen> {
   }
 
   Future<String> _load() async {
+    final stopwatch = Stopwatch()..start();
+    _recordLog('文档预览加载开始');
+    try {
+      final content = await _loadContent();
+      _recordLog(
+        '文档预览加载完成 characters=${content.length} '
+        'elapsedMs=${stopwatch.elapsedMilliseconds}',
+      );
+      return content;
+    } catch (error, stackTrace) {
+      _recordLog(
+        '文档预览加载失败 errorType=${error.runtimeType} '
+        'elapsedMs=${stopwatch.elapsedMilliseconds}',
+        level: DeveloperLogLevel.warning,
+        error: error,
+        stackTrace: stackTrace,
+      );
+      rethrow;
+    }
+  }
+
+  Future<String> _loadContent() async {
     const maxBytes = 8 * 1024 * 1024;
     final rawUrl = widget.track.streamUrl ?? widget.track.downloadUrl;
     if (rawUrl == null) throw const FormatException('没有可读取的文件地址');
@@ -69,7 +103,7 @@ class _TextDocumentViewerScreenState extends State<TextDocumentViewerScreen> {
             uri.scheme.toLowerCase() != 'https')) {
       throw const FormatException('文件地址无效');
     }
-    final client = widget.client ?? http.Client();
+    final client = widget.client ?? createAppHttpClient();
     final ownsClient = widget.client == null;
     final timeoutClient = ApiTimeoutClient(
       client,
@@ -93,7 +127,10 @@ class _TextDocumentViewerScreenState extends State<TextDocumentViewerScreen> {
     int maxBytes,
   ) async {
     var uri = originalUri;
-    var headers = {...mediaRequestHeaders(uri), ...widget.headers};
+    var headers = {
+      ...mediaRequestHeaders(uri, sourceKey: widget.sourceKey),
+      ...widget.headers,
+    };
     late http.StreamedResponse response;
     for (var redirectCount = 0; redirectCount <= 5; redirectCount++) {
       final request = http.Request('GET', uri)
@@ -117,11 +154,11 @@ class _TextDocumentViewerScreenState extends State<TextDocumentViewerScreen> {
       if (!_sameOrigin(uri, redirectedUri)) {
         headers = {
           for (final entry in headers.entries)
-            if (!_isCredentialHeader(entry.key)) entry.key: entry.value,
+            if (!_isSensitiveRedirectHeader(entry.key)) entry.key: entry.value,
         };
       }
       uri = redirectedUri;
-      headers.addAll(mediaRequestHeaders(uri));
+      headers.addAll(mediaRequestHeaders(uri, sourceKey: widget.sourceKey));
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw HttpException('服务器返回 ${response.statusCode}');
@@ -151,12 +188,13 @@ class _TextDocumentViewerScreenState extends State<TextDocumentViewerScreen> {
       first.host.toLowerCase() == second.host.toLowerCase() &&
       first.port == second.port;
 
-  bool _isCredentialHeader(String name) => const {
+  bool _isSensitiveRedirectHeader(String name) => const {
     'authorization',
     'cookie',
     'cookie2',
     'set-cookie',
     'proxy-authorization',
+    'referer',
   }.contains(name.toLowerCase());
 
   String _decodeContent(
@@ -186,15 +224,27 @@ class _TextDocumentViewerScreenState extends State<TextDocumentViewerScreen> {
         overflow: TextOverflow.ellipsis,
       ),
       actions: [
+        _translationAction(),
         IconButton(
           tooltip: '复制全文',
           icon: const Icon(Icons.copy_all_outlined),
           onPressed: _copyAll,
         ),
-        IconButton(
-          tooltip: '下载',
-          icon: const Icon(Icons.download_outlined),
-          onPressed: _download,
+        PopupMenuButton<String>(
+          key: const ValueKey('text-export-menu'),
+          tooltip: '导出文本',
+          onSelected: (value) {
+            switch (value) {
+              case 'original':
+                unawaited(_download());
+              case 'visible':
+                unawaited(_exportVisibleText());
+            }
+          },
+          itemBuilder: (context) => const [
+            PopupMenuItem<String>(value: 'original', child: Text('导出原文件')),
+            PopupMenuItem<String>(value: 'visible', child: Text('导出当前文本')),
+          ],
         ),
       ],
     ),
@@ -226,6 +276,10 @@ class _TextDocumentViewerScreenState extends State<TextDocumentViewerScreen> {
         if (!snapshot.hasData) {
           return const Center(child: CircularProgressIndicator());
         }
+        final originalContent = snapshot.data!;
+        final visibleContent = _showTranslatedContent
+            ? _translatedContent ?? originalContent
+            : originalContent;
         return SelectionArea(
           child: SingleChildScrollView(
             padding: EdgeInsets.fromLTRB(
@@ -239,7 +293,8 @@ class _TextDocumentViewerScreenState extends State<TextDocumentViewerScreen> {
             child: SizedBox(
               width: double.infinity,
               child: Text(
-                snapshot.data!,
+                visibleContent,
+                key: const ValueKey('text-document-content'),
                 style: Theme.of(context).textTheme.bodyMedium
                     ?.copyWith(fontFamily: 'monospace', height: 1.45),
               ),
@@ -250,32 +305,178 @@ class _TextDocumentViewerScreenState extends State<TextDocumentViewerScreen> {
     ),
   );
 
+  Widget _translationAction() {
+    final service = TranslationServiceScope.maybeOf(context);
+    final hasTranslation = _translatedContent != null;
+    final tooltip = _translationInProgress
+        ? '正在翻译'
+        : hasTranslation
+        ? (_showTranslatedContent ? '显示原文' : '显示译文')
+        : '翻译文本';
+    return IconButton(
+      key: const ValueKey('text-document-translate'),
+      tooltip: tooltip,
+      onPressed: _translationInProgress
+          ? null
+          : hasTranslation
+          ? () =>
+                setState(() => _showTranslatedContent = !_showTranslatedContent)
+          : service == null
+          ? null
+          : _translateContent,
+      icon: _translationInProgress
+          ? const SizedBox.square(
+              dimension: 20,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : Icon(hasTranslation ? Icons.translate : Icons.g_translate_outlined),
+    );
+  }
+
+  Future<void> _translateContent() async {
+    final service = TranslationServiceScope.maybeOf(context);
+    if (service == null || _translationInProgress) return;
+    setState(() => _translationInProgress = true);
+    try {
+      final originalContent = await _content;
+      final translated = await service.translateLongText(
+        originalContent,
+        sourceLanguage: 'ja',
+      );
+      if (!mounted) return;
+      setState(() {
+        _translatedContent = translated;
+        _showTranslatedContent = true;
+      });
+    } catch (error) {
+      _recordLog(
+        '文档翻译失败 errorType=${error.runtimeType}',
+        level: DeveloperLogLevel.warning,
+        error: error,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('翻译失败：$error')));
+    } finally {
+      if (mounted) setState(() => _translationInProgress = false);
+    }
+  }
+
   Future<void> _download() async {
+    final stopwatch = Stopwatch()..start();
+    _recordLog('文档下载开始');
     try {
       final file = await downloadMediaFile(
         widget.track,
+        sourceKey: widget.sourceKey,
         headers: widget.headers,
+      );
+      String? externalUri;
+      try {
+        externalUri = await externalFileExportService.copyFile(file);
+      } on Object catch (error) {
+        _recordLog(
+          '文档外部保存失败 errorType=${error.runtimeType}',
+          level: DeveloperLogLevel.warning,
+        );
+      }
+      _recordLog(
+        '文档下载完成 bytes=${await file.length()} '
+        'elapsedMs=${stopwatch.elapsedMilliseconds}',
       );
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('已保存到 ${file.path}'),
+          content: Text(externalUri == null ? '已保存到应用目录' : '已保存到所选外部目录'),
           action: SnackBarAction(
-            label: '复制路径',
-            onPressed: () => Clipboard.setData(ClipboardData(text: file.path)),
+            label: externalUri == null ? '复制路径' : '复制位置',
+            onPressed: () => Clipboard.setData(
+              ClipboardData(text: externalUri ?? file.path),
+            ),
           ),
         ),
       );
     } catch (error) {
+      _recordLog(
+        '文档下载失败 errorType=${error.runtimeType} '
+        'elapsedMs=${stopwatch.elapsedMilliseconds}',
+        level: DeveloperLogLevel.warning,
+        error: error,
+      );
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('下载失败：$error')));
     }
   }
 
+  Future<void> _exportVisibleText() async {
+    final stopwatch = Stopwatch()..start();
+    _recordLog('当前文本导出开始');
+    try {
+      final originalContent = await _content;
+      final content = _showTranslatedContent
+          ? _translatedContent ?? originalContent
+          : originalContent;
+      final fileName = _exportFileName();
+      final uri = await externalFileExportService.writeBytes(
+        fileName: fileName,
+        mimeType: _mimeTypeFor(fileName),
+        bytes: Uint8List.fromList(utf8.encode(content)),
+      );
+      _recordLog(
+        '当前文本导出完成 fileName=$fileName '
+        'characters=${content.length} '
+        'elapsedMs=${stopwatch.elapsedMilliseconds}',
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(uri == null ? '未导出文本' : '文本已导出到指定目录')),
+      );
+    } catch (error, stackTrace) {
+      _recordLog(
+        '当前文本导出失败 errorType=${error.runtimeType} '
+        'elapsedMs=${stopwatch.elapsedMilliseconds}',
+        level: DeveloperLogLevel.warning,
+        error: error,
+        stackTrace: stackTrace,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('导出文本失败：$error')));
+    }
+  }
+
+  String _exportFileName() {
+    final rawUrl = widget.track.streamUrl ?? widget.track.downloadUrl;
+    final uri = Uri.tryParse(rawUrl ?? '');
+    final urlName = uri?.pathSegments.isNotEmpty == true
+        ? uri!.pathSegments.last
+        : '';
+    final candidate = urlName.trim().isEmpty
+        ? widget.track.title.trim()
+        : urlName;
+    if (candidate.contains('.')) return candidate;
+    return candidate.isEmpty ? 'document.txt' : '$candidate.txt';
+  }
+
+  String _mimeTypeFor(String fileName) {
+    final extension = fileName.split('.').last.toLowerCase();
+    return switch (extension) {
+      'md' => 'text/markdown',
+      'lrc' => 'text/plain',
+      'srt' => 'application/x-subrip',
+      'ass' => 'text/plain',
+      'vtt' => 'text/vtt',
+      'html' || 'htm' => 'text/html',
+      _ => 'text/plain',
+    };
+  }
+
   void _reload() {
     setState(() {
       _content = _load();
+      _translatedContent = null;
+      _showTranslatedContent = false;
     });
   }
 
@@ -295,9 +496,35 @@ class _TextDocumentViewerScreenState extends State<TextDocumentViewerScreen> {
         ..hideCurrentSnackBar()
         ..showSnackBar(const SnackBar(content: Text('全文已复制')));
     } catch (error) {
+      _recordLog(
+        '文档复制失败 errorType=${error.runtimeType}',
+        level: DeveloperLogLevel.warning,
+        error: error,
+      );
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('复制失败：$error')));
     }
+  }
+
+  void _recordLog(
+    String message, {
+    DeveloperLogLevel level = DeveloperLogLevel.info,
+    Object? error,
+    StackTrace? stackTrace,
+  }) {
+    final logs = widget.developerLogs;
+    if (logs == null) return;
+    unawaited(
+      logs
+          .record(
+            '媒体文档 source=${widget.sourceKey ?? 'unknown'} '
+            'track=${widget.track.trackKey} $message',
+            level: level,
+            error: error,
+            stackTrace: stackTrace,
+          )
+          .catchError((_) {}),
+    );
   }
 }

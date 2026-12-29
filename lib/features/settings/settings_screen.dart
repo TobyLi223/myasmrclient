@@ -1,12 +1,24 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/developer_log.dart';
+import '../../data/local/translation_credential_store.dart';
 import '../../domain/card_tag_category.dart';
+import '../../domain/japanese_asmr_entry.dart';
+import '../../domain/price_tag_color_scheme.dart';
+import '../media/image_ocr_service.dart';
+import '../media/media_downloads_screen.dart';
 import '../account/asmr_one_account_controller.dart';
 import '../account/asmr_one_account_screen.dart';
+import '../discover/price_tag_palette.dart';
 import '../player/player_layout.dart';
 import 'developer_logs_screen.dart';
+import 'external_storage_access_tile.dart';
 import 'app_settings_controller.dart';
+import 'storage_usage_tile.dart';
+import 'storage_management_screen.dart';
+import 'storage_management_service.dart';
 
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({
@@ -15,18 +27,24 @@ class SettingsScreen extends StatelessWidget {
     required this.defaultDiscoverySource,
     this.controller,
     this.developerLogs,
+    this.translationCredentials,
+    this.imageOcr,
+    this.storageManagement,
   });
 
   final AsmrOneAccountController? account;
   final String defaultDiscoverySource;
   final AppSettingsController? controller;
   final DeveloperLogService? developerLogs;
+  final TranslationCredentialStore? translationCredentials;
+  final ImageOcrService? imageOcr;
+  final StorageManagementService? storageManagement;
 
   @override
   Widget build(BuildContext context) {
     final listenables = <Listenable>[
-      if (controller != null) controller!,
-      if (account != null) account!,
+      ...[controller].whereType<Listenable>(),
+      ...[account].whereType<Listenable>(),
     ];
     return AnimatedBuilder(
       animation: listenables.isEmpty
@@ -75,6 +93,7 @@ class SettingsScreen extends StatelessWidget {
           const SizedBox(height: 24),
           Text('发现与外观', style: Theme.of(context).textTheme.titleMedium),
           DropdownButtonFormField<String>(
+            isExpanded: true,
             key: ValueKey(
               'settings-default-source-${controller?.settings.defaultSource ?? defaultDiscoverySource}',
             ),
@@ -84,6 +103,10 @@ class SettingsScreen extends StatelessWidget {
             items: const [
               DropdownMenuItem(value: 'eara', child: Text('Eara')),
               DropdownMenuItem(value: 'asmr-one', child: Text('ASMR.ONE')),
+              DropdownMenuItem(
+                value: japaneseAsmrSourceKey,
+                child: Text('Japanese ASMR'),
+              ),
             ],
             onChanged: controller == null
                 ? null
@@ -92,6 +115,7 @@ class SettingsScreen extends StatelessWidget {
                   },
           ),
           DropdownButtonFormField<String>(
+            isExpanded: true,
             key: ValueKey(
               'settings-theme-mode-${controller?.settings.themeMode ?? 'system'}',
             ),
@@ -107,6 +131,24 @@ class SettingsScreen extends StatelessWidget {
                 : (v) {
                     if (v != null) controller!.setThemeMode(v);
                   },
+          ),
+          RadioGroup<PriceTagColorScheme>(
+            groupValue:
+                controller?.settings.priceTagColorScheme ??
+                PriceTagColorScheme.fiveAnchors,
+            onChanged: (scheme) {
+              if (scheme != null) controller?.setPriceTagColorScheme(scheme);
+            },
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final scheme in PriceTagColorScheme.values)
+                  _PriceTagSchemeCard(
+                    scheme: scheme,
+                    enabled: controller != null,
+                  ),
+              ],
+            ),
           ),
           Card(
             child: ListTile(
@@ -148,6 +190,7 @@ class SettingsScreen extends StatelessWidget {
             onChanged: controller?.setShowSimilarWorks,
           ),
           DropdownButtonFormField<String>(
+            isExpanded: true,
             key: ValueKey(
               'settings-content-language-${controller?.settings.contentLanguage ?? 'all'}',
             ),
@@ -170,6 +213,7 @@ class SettingsScreen extends StatelessWidget {
           ),
           if (account?.isLoggedIn == true) ...[
             DropdownButtonFormField<String?>(
+              isExpanded: true,
               key: ValueKey(
                 'settings-default-cloud-playlist-${controller?.settings.defaultCloudPlaylistId ?? ''}',
               ),
@@ -189,9 +233,7 @@ class SettingsScreen extends StatelessWidget {
                     child: Text(playlist.displayName),
                   ),
               ],
-              onChanged: controller == null
-                  ? null
-                  : controller!.setDefaultCloudPlaylistId,
+              onChanged: controller?.setDefaultCloudPlaylistId,
             ),
           ] else
             const ListTile(
@@ -201,6 +243,7 @@ class SettingsScreen extends StatelessWidget {
               subtitle: Text('登录 ASMR.ONE 后选择默认歌单'),
             ),
           DropdownButtonFormField<String>(
+            isExpanded: true,
             key: ValueKey(
               'settings-server-${controller?.settings.sourceServer ?? 'api.asmr.one'}',
             ),
@@ -238,6 +281,131 @@ class SettingsScreen extends StatelessWidget {
             onChanged: controller?.setUseDynamicColor,
           ),
           const SizedBox(height: 24),
+          Text('翻译', style: Theme.of(context).textTheme.titleMedium),
+          SwitchListTile(
+            key: const ValueKey('settings-auto-translate-card-titles'),
+            contentPadding: EdgeInsets.zero,
+            secondary: const Icon(Icons.translate_rounded),
+            title: const Text('自动翻译卡片日语标题'),
+            subtitle: const Text('首页和收藏页生效；关闭后可长按标题手动翻译'),
+            value: controller?.settings.autoTranslateCardTitles ?? false,
+            onChanged: controller?.setAutoTranslateCardTitles,
+          ),
+          DropdownButtonFormField<String>(
+            isExpanded: true,
+            key: ValueKey(
+              'settings-translation-provider-${controller?.settings.translationProvider ?? 'google'}',
+            ),
+            initialValue: controller?.settings.translationProvider ?? 'google',
+            decoration: const InputDecoration(labelText: '翻译服务'),
+            items: const [
+              DropdownMenuItem(
+                value: 'google',
+                child: Text('Google 翻译网页接口（免密实验）'),
+              ),
+              DropdownMenuItem(value: 'caiyun', child: Text('彩云小译网页接口（免密）')),
+              DropdownMenuItem(
+                value: 'openai-compatible',
+                child: Text('通用大模型接口（OpenAI 兼容）'),
+              ),
+            ],
+            onChanged: controller == null
+                ? null
+                : (value) {
+                    if (value != null) {
+                      unawaited(controller!.setTranslationProvider(value));
+                    }
+                  },
+          ),
+          DropdownButtonFormField<String>(
+            isExpanded: true,
+            key: ValueKey(
+              'settings-translation-target-${controller?.settings.translationTargetLanguage ?? 'zh-CN'}',
+            ),
+            initialValue:
+                controller?.settings.translationTargetLanguage ?? 'zh-CN',
+            decoration: const InputDecoration(
+              labelText: '翻译目标语言',
+              helperText: '繁体中文及英语系统会自动匹配系统语言；其他语言使用此设置。',
+            ),
+            items: const [
+              DropdownMenuItem(value: 'zh-CN', child: Text('简体中文')),
+              DropdownMenuItem(value: 'zh-TW', child: Text('繁体中文')),
+              DropdownMenuItem(value: 'en', child: Text('英语')),
+            ],
+            onChanged: controller == null
+                ? null
+                : (value) {
+                    if (value != null) {
+                      unawaited(
+                        controller!.setTranslationTargetLanguage(value),
+                      );
+                    }
+                  },
+          ),
+          _ImageOcrSettingsTile(service: imageOcr ?? imageOcrService),
+          if (controller?.settings.translationProvider ==
+              'openai-compatible') ...[
+            ListTile(
+              key: const ValueKey('settings-translation-llm-endpoint'),
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.link_outlined),
+              title: const Text('大模型 API 地址'),
+              subtitle: Text(
+                controller?.settings.translationLlmEndpoint.isEmpty == true
+                    ? '尚未设置'
+                    : controller!.settings.translationLlmEndpoint,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              trailing: const Icon(Icons.edit_outlined),
+              onTap: controller == null
+                  ? null
+                  : () => _editTranslationText(
+                      context,
+                      title: '大模型 API 地址',
+                      initialValue: controller!.settings.translationLlmEndpoint,
+                      hintText: '例如 https://example.com/v1/chat/completions',
+                      onSave: controller!.setTranslationLlmEndpoint,
+                    ),
+            ),
+            ListTile(
+              key: const ValueKey('settings-translation-llm-model'),
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.memory_outlined),
+              title: const Text('大模型名称'),
+              subtitle: Text(
+                controller?.settings.translationLlmModel.isEmpty == true
+                    ? '尚未设置'
+                    : controller!.settings.translationLlmModel,
+              ),
+              trailing: const Icon(Icons.edit_outlined),
+              onTap: controller == null
+                  ? null
+                  : () => _editTranslationText(
+                      context,
+                      title: '大模型名称',
+                      initialValue: controller!.settings.translationLlmModel,
+                      hintText: '例如 gpt-4o-mini',
+                      onSave: controller!.setTranslationLlmModel,
+                    ),
+            ),
+            ListTile(
+              key: const ValueKey('settings-translation-llm-key'),
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.key_outlined),
+              title: const Text('大模型 API 密钥'),
+              subtitle: const Text('密钥仅保存在 Android 安全存储中'),
+              trailing: const Icon(Icons.edit_outlined),
+              onTap: translationCredentials == null
+                  ? null
+                  : () => _editTranslationSecret(
+                      context,
+                      translationCredentials!,
+                    ),
+            ),
+          ],
+          const SizedBox(height: 24),
           Text('搜索', style: Theme.of(context).textTheme.titleMedium),
           ListTile(
             key: const ValueKey('settings-global-filter'),
@@ -257,13 +425,17 @@ class SettingsScreen extends StatelessWidget {
                 : () => _editGlobalFilter(context, controller!),
           ),
           const SizedBox(height: 24),
-          Text('播放行为', style: Theme.of(context).textTheme.titleMedium),
+          Text('音频设置', style: Theme.of(context).textTheme.titleMedium),
           DropdownButtonFormField<String>(
+            isExpanded: true,
             key: ValueKey(
               'settings-playback-quality-${controller?.settings.playbackQuality ?? 'quality'}',
             ),
             initialValue: controller?.settings.playbackQuality ?? 'quality',
-            decoration: const InputDecoration(labelText: '音质'),
+            decoration: const InputDecoration(
+              labelText: '音质',
+              helperText: '仅在 ASMR.ONE 源提供低质量音轨时生效',
+            ),
             items: const [
               DropdownMenuItem(value: 'quality', child: Text('质量优先')),
               DropdownMenuItem(value: 'data-saving', child: Text('流量优先')),
@@ -284,6 +456,7 @@ class SettingsScreen extends StatelessWidget {
             onChanged: controller?.setPreferEffectsFolder,
           ),
           DropdownButtonFormField<String>(
+            isExpanded: true,
             key: ValueKey(
               'settings-audio-type-${controller?.settings.preferredAudioType ?? 'all'}',
             ),
@@ -304,26 +477,60 @@ class SettingsScreen extends StatelessWidget {
                     if (value != null) controller!.setPreferredAudioType(value);
                   },
           ),
-          SwitchListTile(
-            key: const ValueKey('settings-burn-in-protection'),
+          ListTile(
+            key: ValueKey(
+              'settings-playback-speed-${controller?.settings.playbackSpeed ?? 1.0}',
+            ),
             contentPadding: EdgeInsets.zero,
-            secondary: const Icon(Icons.brightness_2_outlined),
-            title: const Text('启动防烧屏'),
-            subtitle: const Text('播放时 1 分钟无操作后显示黑色遮罩，触摸屏幕可恢复'),
-            value: controller?.settings.burnInProtection ?? false,
-            onChanged: controller?.setBurnInProtection,
+            leading: const Icon(Icons.speed_outlined),
+            title: const Text('播放速度'),
+            subtitle: Text(
+              '${(controller?.settings.playbackSpeed ?? 1.0).toStringAsFixed(2)}×（范围 0.50–3.00）',
+            ),
+            trailing: const Icon(Icons.edit_outlined),
+            onTap: controller == null
+                ? null
+                : () => _editPlaybackSpeed(context, controller!),
+          ),
+          ListTile(
+            key: ValueKey(
+              'settings-volume-multiplier-${controller?.settings.volumeMultiplier ?? 1.0}',
+            ),
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.volume_up_outlined),
+            title: const Text('音量倍率'),
+            subtitle: Text(
+              '${(controller?.settings.volumeMultiplier ?? 1.0).toStringAsFixed(1)}×（范围 1.0–8.0；过高音量可能损伤听力）',
+            ),
+            trailing: const Icon(Icons.edit_outlined),
+            onTap: controller == null
+                ? null
+                : () => _editVolumeMultiplier(context, controller!),
           ),
           SwitchListTile(
-            key: const ValueKey('settings-auto-next'),
-            title: const Text('自动播放下一首'),
-            value: controller?.settings.autoNext ?? true,
-            onChanged: controller == null ? null : controller!.setAutoNext,
+            key: const ValueKey('settings-reverse-channels'),
+            contentPadding: EdgeInsets.zero,
+            secondary: const Icon(Icons.swap_horiz_outlined),
+            title: const Text('反转声道'),
+            subtitle: const Text('交换左右声道输出（需要播放管线支持）'),
+            value: controller?.settings.reverseChannels ?? false,
+            onChanged: controller?.setReverseChannels,
+          ),
+          SwitchListTile(
+            key: const ValueKey('settings-merge-channels'),
+            contentPadding: EdgeInsets.zero,
+            secondary: const Icon(Icons.merge_type_outlined),
+            title: const Text('合并声道'),
+            subtitle: const Text('将左右声道合并为单声道（需要播放管线支持）'),
+            value: controller?.settings.mergeChannels ?? false,
+            onChanged: controller?.setMergeChannels,
           ),
           DropdownButtonFormField<int>(
+            isExpanded: true,
             key: ValueKey(
-              'settings-forward-skip-${controller?.settings.forwardSkipSeconds ?? 30}',
+              'settings-forward-skip-${controller?.settings.forwardSkipSeconds ?? 15}',
             ),
-            initialValue: controller?.settings.forwardSkipSeconds ?? 30,
+            initialValue: controller?.settings.forwardSkipSeconds ?? 15,
             decoration: const InputDecoration(labelText: '快进跳跃秒数'),
             items: _skipSeconds
                 .map(
@@ -340,10 +547,11 @@ class SettingsScreen extends StatelessWidget {
                   },
           ),
           DropdownButtonFormField<int>(
+            isExpanded: true,
             key: ValueKey(
-              'settings-rewind-skip-${controller?.settings.rewindSkipSeconds ?? 5}',
+              'settings-rewind-skip-${controller?.settings.rewindSkipSeconds ?? 15}',
             ),
-            initialValue: controller?.settings.rewindSkipSeconds ?? 5,
+            initialValue: controller?.settings.rewindSkipSeconds ?? 15,
             decoration: const InputDecoration(labelText: '倒带跳跃秒数'),
             items: _skipSeconds
                 .map(
@@ -360,6 +568,24 @@ class SettingsScreen extends StatelessWidget {
                   },
           ),
           SwitchListTile(
+            key: const ValueKey('settings-ignore-audio-focus'),
+            contentPadding: EdgeInsets.zero,
+            secondary: const Icon(Icons.headset_off_outlined),
+            title: const Text('忽略媒体音频焦点'),
+            subtitle: const Text('开启后可与其他播放器同时播放；电话等系统事件仍可能影响播放'),
+            value: controller?.settings.ignoreAudioFocus ?? false,
+            onChanged: controller?.setIgnoreAudioFocus,
+          ),
+          const SizedBox(height: 24),
+          Text('播放行为', style: Theme.of(context).textTheme.titleMedium),
+          SwitchListTile(
+            key: const ValueKey('settings-auto-next'),
+            contentPadding: EdgeInsets.zero,
+            title: const Text('自动播放下一首'),
+            value: controller?.settings.autoNext ?? true,
+            onChanged: controller?.setAutoNext,
+          ),
+          SwitchListTile(
             key: const ValueKey('settings-keep-screen-on'),
             contentPadding: EdgeInsets.zero,
             secondary: const Icon(Icons.brightness_7_outlined),
@@ -367,17 +593,6 @@ class SettingsScreen extends StatelessWidget {
             subtitle: const Text('仅在 Android 应用前台播放时生效'),
             value: controller?.settings.keepScreenOnWhilePlaying ?? false,
             onChanged: controller?.setKeepScreenOnWhilePlaying,
-          ),
-          const SizedBox(height: 24),
-          Text('字幕', style: Theme.of(context).textTheme.titleMedium),
-          SwitchListTile(
-            key: const ValueKey('settings-show-subtitles'),
-            contentPadding: EdgeInsets.zero,
-            secondary: const Icon(Icons.subtitles_outlined),
-            title: const Text('启用字幕'),
-            subtitle: const Text('播放时自动加载作品关联的字幕或台词'),
-            value: controller?.settings.showSubtitles ?? false,
-            onChanged: controller?.setShowSubtitles,
           ),
           const SizedBox(height: 24),
           Text('作品来源', style: Theme.of(context).textTheme.titleMedium),
@@ -393,6 +608,38 @@ class SettingsScreen extends StatelessWidget {
           ),
           const SizedBox(height: 16),
           const Divider(),
+          ExternalStorageAccessTile(),
+          ListTile(
+            key: const ValueKey('settings-download-manager'),
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.download_for_offline_outlined),
+            title: const Text('下载管理'),
+            subtitle: const Text('查看进度、取消任务或导出媒体文件'),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => const MediaDownloadsScreen(),
+              ),
+            ),
+          ),
+          if (storageManagement != null && controller != null)
+            ListTile(
+              key: const ValueKey('settings-storage-management'),
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.storage_outlined),
+              title: const Text('缓存与数据库管理'),
+              subtitle: const Text('调整容量、查看占用、清理缓存或压缩数据库'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => StorageManagementScreen(
+                    service: storageManagement!,
+                    settings: controller!,
+                  ),
+                ),
+              ),
+            )
+          else
+            StorageUsageTile(developerLogs: developerLogs),
           ListTile(
             key: const ValueKey('settings-developer-logs'),
             contentPadding: EdgeInsets.zero,
@@ -419,6 +666,74 @@ class SettingsScreen extends StatelessWidget {
     );
   }
 
+  Future<void> _editTranslationText(
+    BuildContext context, {
+    required String title,
+    required String initialValue,
+    required String hintText,
+    required Future<void> Function(String value) onSave,
+  }) async {
+    final text = TextEditingController(text: initialValue);
+    final result = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          key: ValueKey('translation-setting-editor-$title'),
+          controller: text,
+          decoration: InputDecoration(hintText: hintText),
+          onSubmitted: (value) => Navigator.pop(dialogContext, value.trim()),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, text.text.trim()),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    text.dispose();
+    if (result != null) await onSave(result);
+  }
+
+  Future<void> _editTranslationSecret(
+    BuildContext context,
+    TranslationCredentialStore credentials,
+  ) async {
+    final text = TextEditingController();
+    final result = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('大模型 API 密钥'),
+        content: TextField(
+          key: const ValueKey('translation-llm-secret-editor'),
+          controller: text,
+          obscureText: true,
+          autocorrect: false,
+          enableSuggestions: false,
+          decoration: const InputDecoration(hintText: '留空并保存可删除已保存的密钥'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, text.text),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    text.dispose();
+    if (result == null) return;
+    await credentials.saveLlmApiKey(result);
+  }
+
   Future<void> _editGlobalFilter(
     BuildContext context,
     AppSettingsController settings,
@@ -430,6 +745,58 @@ class SettingsScreen extends StatelessWidget {
     );
     if (result != null) await settings.setGlobalFilterText(result);
   }
+
+  Future<void> _editPlaybackSpeed(
+    BuildContext context,
+    AppSettingsController settings,
+  ) async {
+    final value = await _editDecimalSetting(
+      context,
+      title: '播放速度',
+      initialValue: settings.settings.playbackSpeed,
+      min: 0.5,
+      max: 3.0,
+      decimals: 2,
+      helperText: '可填写 0.50–3.00 之间的数值。',
+    );
+    if (value != null) await settings.setPlaybackSpeed(value);
+  }
+
+  Future<void> _editVolumeMultiplier(
+    BuildContext context,
+    AppSettingsController settings,
+  ) async {
+    final value = await _editDecimalSetting(
+      context,
+      title: '音量倍率',
+      initialValue: settings.settings.volumeMultiplier,
+      min: 1.0,
+      max: 8.0,
+      decimals: 1,
+      helperText: '可填写 1.0–8.0 之间的数值；过高音量可能损伤听力。',
+    );
+    if (value != null) await settings.setVolumeMultiplier(value);
+  }
+
+  Future<double?> _editDecimalSetting(
+    BuildContext context, {
+    required String title,
+    required double initialValue,
+    required double min,
+    required double max,
+    required int decimals,
+    required String helperText,
+  }) => showDialog<double>(
+    context: context,
+    builder: (_) => _DecimalSettingDialog(
+      title: title,
+      initialValue: initialValue,
+      min: min,
+      max: max,
+      decimals: decimals,
+      helperText: helperText,
+    ),
+  );
 
   Future<void> _openCardMetadataSettings(
     BuildContext context,
@@ -724,7 +1091,6 @@ class SettingsScreen extends StatelessWidget {
         title: const Text('添加特殊标签颜色'),
         content: TextField(
           controller: text,
-          autofocus: true,
           decoration: const InputDecoration(
             labelText: '标签文字',
             hintText: '例如：ASMR',
@@ -746,6 +1112,159 @@ class SettingsScreen extends StatelessWidget {
     text.dispose();
     return result;
   }
+}
+
+class _PriceTagSchemeCard extends StatelessWidget {
+  const _PriceTagSchemeCard({required this.scheme, required this.enabled});
+
+  final PriceTagColorScheme scheme;
+  final bool enabled;
+
+  @override
+  Widget build(BuildContext context) => Card(
+    key: ValueKey('settings-price-tag-scheme-${scheme.key}'),
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        RadioListTile<PriceTagColorScheme>(
+          value: scheme,
+          title: Text(scheme.label),
+          enabled: enabled,
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+          child: Row(
+            children: [
+              for (final price in const [330, 1100, 2200]) ...[
+                if (price > 330) const SizedBox(width: 8),
+                Expanded(
+                  child: _PriceTagPreview(price: price, scheme: scheme),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+class _PriceTagPreview extends StatelessWidget {
+  const _PriceTagPreview({required this.price, required this.scheme});
+
+  final int price;
+  final PriceTagColorScheme scheme;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final palette = priceTagPaletteFor(price, colors.onSurface, scheme: scheme);
+    final background = palette.background.withValues(alpha: 0.84);
+    return Container(
+      alignment: Alignment.center,
+      padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 3),
+      decoration: BoxDecoration(
+        color: background,
+        border: Border.all(color: priceTagBorderColor(palette.background)),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(
+        '¥${price.toString()}',
+        maxLines: 1,
+        style: Theme.of(context).textTheme.labelSmall
+            ?.copyWith(color: palette.foreground),
+      ),
+    );
+  }
+}
+
+class _ImageOcrSettingsTile extends StatefulWidget {
+  const _ImageOcrSettingsTile({required this.service});
+
+  final ImageOcrService service;
+
+  @override
+  State<_ImageOcrSettingsTile> createState() => _ImageOcrSettingsTileState();
+}
+
+class _ImageOcrSettingsTileState extends State<_ImageOcrSettingsTile> {
+  late Future<ImageOcrStatus> _status = widget.service.status();
+  bool _downloading = false;
+
+  void _refresh() {
+    setState(() => _status = widget.service.status());
+  }
+
+  Future<void> _download() async {
+    if (_downloading) return;
+    setState(() => _downloading = true);
+    try {
+      await widget.service.download();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('日文图片 OCR 模型已下载')));
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('离线 OCR 模型下载失败，请检查网络后重试')));
+    } finally {
+      if (mounted) {
+        setState(() {
+          _downloading = false;
+          _status = widget.service.status();
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<ImageOcrStatus>(
+    future: _status,
+    builder: (context, snapshot) {
+      final status = snapshot.data;
+      final isChecking = snapshot.connectionState != ConnectionState.done;
+      final canDownload =
+          !_downloading &&
+          !isChecking &&
+          snapshot.hasData &&
+          status!.supported &&
+          !status.available;
+      final subtitle = isChecking
+          ? '正在检查模型状态…'
+          : snapshot.hasError
+          ? '无法检查状态，点击重试'
+          : !status!.supported
+          ? '当前设备不支持'
+          : status.available
+          ? '模型已就绪，可在图片浏览器中翻译日文文字'
+          : '离线模型约 150 MiB；仅在手动下载时获取';
+      return ListTile(
+        key: const ValueKey('settings-image-ocr'),
+        contentPadding: EdgeInsets.zero,
+        leading: const Icon(Icons.document_scanner_outlined),
+        title: const Text('日文图片 OCR 模型'),
+        subtitle: Text(subtitle),
+        trailing: _downloading
+            ? const SizedBox.square(
+                dimension: 22,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : isChecking
+            ? const Icon(Icons.downloading_outlined)
+            : status?.available == true
+            ? const Icon(Icons.check_circle_outline)
+            : canDownload
+            ? IconButton(
+                tooltip: '下载 OCR 模型',
+                onPressed: _download,
+                icon: const Icon(Icons.download_for_offline_outlined),
+              )
+            : const Icon(Icons.error_outline),
+        onTap: snapshot.hasError ? _refresh : null,
+      );
+    },
+  );
 }
 
 class _SettingsListenable extends ChangeNotifier {
@@ -802,6 +1321,79 @@ class _GlobalFilterDialogState extends State<_GlobalFilterDialog> {
         onPressed: () => Navigator.pop(context, _textController.text.trim()),
         child: const Text('保存'),
       ),
+    ],
+  );
+}
+
+class _DecimalSettingDialog extends StatefulWidget {
+  const _DecimalSettingDialog({
+    required this.title,
+    required this.initialValue,
+    required this.min,
+    required this.max,
+    required this.decimals,
+    required this.helperText,
+  });
+
+  final String title;
+  final double initialValue;
+  final double min;
+  final double max;
+  final int decimals;
+  final String helperText;
+
+  @override
+  State<_DecimalSettingDialog> createState() => _DecimalSettingDialogState();
+}
+
+class _DecimalSettingDialogState extends State<_DecimalSettingDialog> {
+  late final TextEditingController _controller = TextEditingController(
+    text: widget.initialValue.toStringAsFixed(widget.decimals),
+  );
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    final value = double.tryParse(_controller.text.trim().replaceAll(',', '.'));
+    if (value == null || !value.isFinite) {
+      setState(() => _errorText = '请输入有效数字');
+      return;
+    }
+    if (value < widget.min || value > widget.max) {
+      setState(
+        () => _errorText =
+            '请输入 ${widget.min.toStringAsFixed(widget.decimals)}–'
+            '${widget.max.toStringAsFixed(widget.decimals)} 之间的数值',
+      );
+      return;
+    }
+    Navigator.of(context).pop(value);
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text(widget.title),
+    content: TextField(
+      controller: _controller,
+      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+      decoration: InputDecoration(
+        labelText: '数值',
+        helperText: widget.helperText,
+        errorText: _errorText,
+      ),
+      onSubmitted: (_) => _save(),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.of(context).pop(),
+        child: const Text('取消'),
+      ),
+      FilledButton(onPressed: _save, child: const Text('保存')),
     ],
   );
 }

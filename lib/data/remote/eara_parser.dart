@@ -59,6 +59,64 @@ class EaraParser {
     );
   }
 
+  SearchResults parseRecommendations(
+    String body, {
+    Uri? relativeBaseUri,
+    int fallbackLimit = 12,
+  }) {
+    final decoded = _decode(body);
+    if (decoded is! Map<String, dynamic> || decoded['items'] is! List) {
+      throw const FormatException(
+        'Eara recommendations response must contain items',
+      );
+    }
+    final items = <SourceWork>[];
+    final seen = <String>{};
+    for (final raw in decoded['items'] as List) {
+      if (raw is! Map<String, dynamic>) continue;
+      final title = raw['title'];
+      if (title is! String || title.trim().isEmpty) continue;
+      final candidates = <String>[
+        if (raw['rj'] is String) raw['rj'] as String,
+        if (raw['originalWorkno'] is String) raw['originalWorkno'] as String,
+        if (raw['original_workno'] is String) raw['original_workno'] as String,
+        if (raw['matchedRjs'] is List)
+          for (final value in raw['matchedRjs'] as List)
+            if (value is String) value,
+        if (raw['matched_rjs'] is List)
+          for (final value in raw['matched_rjs'] as List)
+            if (value is String) value,
+      ];
+      String? rj;
+      for (final candidate in candidates) {
+        try {
+          rj = normalizeRj(candidate);
+          break;
+        } on ArgumentError {
+          continue;
+        }
+      }
+      if (rj == null || !seen.add(rj)) continue;
+      items.add(
+        SourceWork(
+          sourceKey: 'eara',
+          sourceId: rj,
+          rj: rj,
+          title: title.trim(),
+          coverUrl: _coverUrl(raw, relativeBaseUri: relativeBaseUri),
+          metadataJson: jsonEncode(raw),
+          tags: _workTags(raw),
+        ),
+      );
+    }
+    return SearchResults(
+      items: List.unmodifiable(items),
+      limit: _integer(decoded['limit']) ?? fallbackLimit,
+      offset: 0,
+      total: _integer(decoded['total']),
+    );
+  }
+
   List<TrackNode> parseTracks(String body) {
     final decoded = _decode(body);
     final rawNodes = decoded is List
@@ -72,14 +130,44 @@ class EaraParser {
       );
     }
     final tracks = <TrackNode>[];
-    void visit(List nodes, String? parentKey) {
+    final idCounts = <String, int>{};
+    final usedKeys = <String>{};
+    dynamic nodeId(Map<String, dynamic> raw) =>
+        raw['id'] ?? raw['key'] ?? raw['track_id'];
+    dynamic nodeChildren(Map<String, dynamic> raw) =>
+        raw['children'] ?? raw['child'] ?? raw['items'] ?? raw['tracks'];
+    void countIds(List nodes) {
+      for (final raw in nodes) {
+        if (raw is! Map<String, dynamic>) continue;
+        final id = nodeId(raw)?.toString();
+        if (id != null) {
+          idCounts.update(id, (count) => count + 1, ifAbsent: () => 1);
+        }
+        final children = nodeChildren(raw);
+        if (children is List) countIds(children);
+      }
+    }
+
+    countIds(rawNodes);
+    void visit(List nodes, String? parentKey, List<String> path) {
       for (var index = 0; index < nodes.length; index++) {
         final raw = nodes[index];
         if (raw is! Map<String, dynamic>) {
           throw const FormatException('Eara track node must be an object');
         }
-        final id = raw['id'] ?? raw['key'] ?? raw['track_id'];
-        final key = id?.toString() ?? '${parentKey ?? 'root'}:$index';
+        final id = nodeId(raw)?.toString();
+        final pathPart = '${id ?? 'node'}#$index';
+        final pathKey = [...path, pathPart].join('/');
+        var key = id ?? '${parentKey ?? 'root'}:$index';
+        if (id != null && idCounts[id]! > 1) key = pathKey;
+        if (!usedKeys.add(key)) {
+          key = pathKey;
+          var suffix = 1;
+          while (!usedKeys.add(key)) {
+            key = '$pathKey#$suffix';
+            suffix++;
+          }
+        }
         final rawTitle = raw['title'];
         final type =
             (raw['type'] ?? raw['fileType'] ?? raw['mimeType'] ?? 'unknown')
@@ -116,21 +204,20 @@ class EaraParser {
             ]),
             mimeType: mimeType,
             sortOrder: tracks.length,
-            extraJson: jsonEncode(raw),
+            extraJson: compactTrackExtraJson(raw),
           ),
         );
-        final children =
-            raw['children'] ?? raw['child'] ?? raw['items'] ?? raw['tracks'];
+        final children = nodeChildren(raw);
         if (children != null) {
           if (children is! List) {
             throw const FormatException('Eara track children must be a list');
           }
-          visit(children, key);
+          visit(children, key, [...path, pathPart]);
         }
       }
     }
 
-    visit(rawNodes, null);
+    visit(rawNodes, null, const []);
     return tracks;
   }
 

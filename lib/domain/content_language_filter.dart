@@ -14,12 +14,23 @@ class ContentLanguageFilter {
     final selected = _canonical(choice);
     if (selected == null || selected == 'all') return true;
 
-    final recognized = metadata.languages
-        .map((edition) => _canonical(edition.code))
+    final reportedLanguages = metadata.contentLanguages.isNotEmpty
+        ? metadata.contentLanguages
+        : [
+            if (metadata.currentLanguage != null) metadata.currentLanguage!,
+            ...metadata.languages.map((edition) => edition.code),
+          ];
+    final recognized = reportedLanguages
+        .map(_canonical)
         .whereType<String>()
         .where((language) => language != 'all')
         .toSet();
-    return recognized.isEmpty || recognized.contains(selected);
+    final hasUnrecognized = reportedLanguages.any(
+      (language) => _canonical(language) == null,
+    );
+    return recognized.isEmpty ||
+        recognized.contains(selected) ||
+        hasUnrecognized;
   }
 
   static String? _canonical(String value) {
@@ -38,7 +49,6 @@ class ContentLanguageFilter {
       return 'ja';
     }
     if (const {
-      'zh',
       'zh-cn',
       'zh-hans',
       'zh-sg',

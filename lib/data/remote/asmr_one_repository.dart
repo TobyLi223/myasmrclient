@@ -3,9 +3,10 @@ import 'dart:async';
 
 import 'package:http/http.dart' as http;
 
+import '../../domain/catalog_filters.dart';
+import '../../domain/catalog_term.dart';
 import '../../domain/media_auth_policy.dart';
 import '../../domain/rj_number.dart';
-import '../../domain/catalog_filters.dart';
 import '../../domain/source_work.dart';
 import '../../domain/track_node.dart';
 import 'api_http_client.dart';
@@ -238,6 +239,41 @@ class AsmrOneRepository {
       token: token,
       user: user is Map<String, dynamic> ? user : body,
     );
+  }
+
+  Future<List<CatalogTermRecord>> listCatalogTerms(
+    String token,
+    CatalogTermKind kind,
+  ) async {
+    final response = await client.get(
+      _endpoint(kind.apiPath),
+      headers: _headers(token),
+    );
+    _ensureSuccess(response);
+    final decoded = _decode(response.body);
+    final dynamic rawItems;
+    if (decoded is List) {
+      rawItems = decoded;
+    } else if (decoded is Map<String, dynamic>) {
+      final endpointKey = kind.apiPath.split('/').last;
+      rawItems =
+          decoded[endpointKey] ??
+          decoded['items'] ??
+          decoded['data'] ??
+          decoded['results'];
+    } else {
+      rawItems = null;
+    }
+    if (rawItems is! List) {
+      throw FormatException(
+        'ASMR.ONE ${kind.storageKey} catalog response is not a list',
+      );
+    }
+    return rawItems
+        .whereType<Map<String, dynamic>>()
+        .map((raw) => _catalogTerm(raw, kind))
+        .whereType<CatalogTermRecord>()
+        .toList(growable: false);
   }
 
   Future<Map<String, dynamic>> getCurrentUser(String token) async {
@@ -544,20 +580,29 @@ class AsmrOneRepository {
     String id, {
     List<TrackNode> tracks = const [],
   }) async {
-    final response = await client.get(
-      _endpoint('/api/work/${Uri.encodeComponent(id)}')
-          .replace(queryParameters: {'v': '2'}),
-      headers: _headers(token),
-    );
+    final uri = _endpoint('/api/work/${Uri.encodeComponent(id)}')
+        .replace(queryParameters: {'v': '2'});
+    var response = await client.get(uri, headers: _headers(token));
+    // Public work details are available without authentication. A stale
+    // account token must not prevent opening a public work or loading its
+    // track tree, so retry only authentication failures anonymously.
+    if (token != null &&
+        token.isNotEmpty &&
+        (response.statusCode == 401 || response.statusCode == 403)) {
+      response = await client.get(uri, headers: _headers(null));
+    }
     final raw = _success(response);
     return _work(raw, tracks: tracks);
   }
 
   Future<List<TrackNode>> getTracks(String? token, String id) async {
-    final response = await client.get(
-      _endpoint('/api/tracks/${Uri.encodeComponent(id)}'),
-      headers: _headers(token),
-    );
+    final uri = _endpoint('/api/tracks/${Uri.encodeComponent(id)}');
+    var response = await client.get(uri, headers: _headers(token));
+    if (token != null &&
+        token.isNotEmpty &&
+        (response.statusCode == 401 || response.statusCode == 403)) {
+      response = await client.get(uri, headers: _headers(null));
+    }
     _ensureSuccess(response);
     final decoded = _decode(response.body);
     final nodes = decoded is List
@@ -616,7 +661,7 @@ class AsmrOneRepository {
             ),
             mimeType: mimeType,
             sortOrder: tracks.length,
-            extraJson: jsonEncode(raw),
+            extraJson: compactTrackExtraJson(raw),
           ),
         );
         final children =
@@ -668,10 +713,10 @@ class AsmrOneRepository {
   }) {
     var rj = '';
     for (final key in [
-      'original_workno',
-      'originalWorkno',
       'source_id',
       'sourceId',
+      'original_workno',
+      'originalWorkno',
     ]) {
       final candidate = _string(raw[key]);
       if (candidate == null) continue;
@@ -686,12 +731,198 @@ class AsmrOneRepository {
       rj: rj,
       title: _string(raw['title'] ?? raw['name']) ?? '',
       coverUrl: _coverUrl(raw),
+      thumbnailCoverUrl: _coverUrl(
+        raw,
+        candidates: const [
+          'thumbnailCoverUrl',
+          'thumbnail_cover_url',
+          'thumbnailUrl',
+          'thumbnail_url',
+          'main_cover_url_small',
+          'smallCoverUrl',
+          'small_cover_url',
+        ],
+      ),
       pageUrl: _string(raw['pageUrl'] ?? raw['page_url']),
       metadataJson: jsonEncode(raw),
       tags: _tags(raw['tags'] ?? raw['tagDetails'] ?? raw['tag_details']),
       duration: _durationFromRaw(raw),
       tracks: tracks,
     );
+  }
+
+  CatalogTermRecord? _catalogTerm(
+    Map<String, dynamic> raw,
+    CatalogTermKind kind,
+  ) {
+    if (raw['special'] == true ||
+        raw['is_special'] == true ||
+        raw['isSpecial'] == true) {
+      return null;
+    }
+    final names = _catalogTermNames(raw);
+    if (names.isEmpty) return null;
+    final sourceTermId = _string(
+      raw['id'] ??
+          raw['term_id'] ??
+          raw['termId'] ??
+          raw['tag_id'] ??
+          raw['tagId'] ??
+          raw['circle_id'] ??
+          raw['circleId'] ??
+          raw['va_id'] ??
+          raw['vaId'],
+    );
+    final fallbackName = names.first.normalizedValue;
+    if (fallbackName.isEmpty) return null;
+    return CatalogTermRecord(
+      sourceKey: 'asmr-one',
+      kind: kind,
+      sourceTermId: sourceTermId ?? 'name:$fallbackName',
+      names: names,
+    );
+  }
+
+  List<CatalogTermName> _catalogTermNames(Map<String, dynamic> raw) {
+    final names = <CatalogTermName>[];
+    final seen = <String>{};
+
+    void add(String? locale, dynamic value) {
+      if (value is String) {
+        final displayValue = value.trim();
+        if (displayValue.isEmpty || _isSearchSyntaxValue(displayValue)) return;
+        final normalizedLocale = _catalogLocale(locale);
+        final key = '$normalizedLocale\u0000${displayValue.toLowerCase()}';
+        if (seen.add(key)) {
+          names.add(
+            CatalogTermName(locale: normalizedLocale, value: displayValue),
+          );
+        }
+        return;
+      }
+      if (value is List) {
+        for (final item in value) {
+          add(locale, item);
+        }
+        return;
+      }
+      if (value is Map) {
+        final nestedLocale =
+            value['locale'] ??
+            value['language'] ??
+            value['lang'] ??
+            value['language_code'];
+        if (nestedLocale != null) {
+          add(
+            nestedLocale.toString(),
+            value['name'] ??
+                value['label'] ??
+                value['title'] ??
+                value['value'] ??
+                value['text'],
+          );
+          return;
+        }
+        for (final entry in value.entries) {
+          final key = entry.key.toString();
+          final entryValue = entry.value;
+          if (_looksLikeLocale(key)) {
+            add(key, entryValue);
+          } else if (const {
+            'name',
+            'label',
+            'title',
+            'value',
+            'text',
+          }.contains(key.toLowerCase())) {
+            add(locale, entryValue);
+          }
+        }
+      }
+    }
+
+    for (final entry in raw.entries) {
+      final key = entry.key.toLowerCase().replaceAll('-', '_');
+      final value = entry.value;
+      if (key == 'name') {
+        add(_localeForPrimaryName(value), value);
+      } else if (key == 'i18n' ||
+          key == 'translations' ||
+          key == 'localizations' ||
+          key == 'names' ||
+          key == 'aliases') {
+        add(null, value);
+      } else if (key.startsWith('name_')) {
+        add(key.substring(5), value);
+      } else if (const {
+        'ja',
+        'jp',
+        'jpn',
+        'en',
+        'eng',
+        'zh',
+        'zh_cn',
+        'zh_tw',
+        'romaji',
+        'romanization',
+        'romanized',
+      }.contains(key)) {
+        add(key, value);
+      } else if (key == 'english_name' ||
+          key == 'japanese_name' ||
+          key == 'chinese_name' ||
+          key == 'romaji_name' ||
+          key == 'romanized_name') {
+        add(key.substring(0, key.indexOf('_')), value);
+      }
+    }
+    return List.unmodifiable(names);
+  }
+
+  bool _isSearchSyntaxValue(String value) {
+    const expression =
+        r'^\$(?:(?:tagw?|circle|va|duration|rate|price|sell|age|lang)|'
+        r'-(?:tagw?|duration|circle|va|age|lang)):[^$]+\$$';
+    return RegExp(expression).hasMatch(value);
+  }
+
+  bool _looksLikeLocale(String value) => RegExp(
+    r'^(?:ja|jp|jpn|en|eng|zh|romaji)(?:[-_][a-z0-9]+)*$',
+    caseSensitive: false,
+  ).hasMatch(value);
+
+  String _catalogLocale(String? value) {
+    final locale = value?.trim().replaceAll('_', '-').toLowerCase() ?? '';
+    if (locale.isEmpty) return 'und';
+    if (locale == 'jp' || locale == 'jpn' || locale.startsWith('ja-')) {
+      return 'ja';
+    }
+    if (locale == 'ja') return 'ja';
+    if (locale == 'en' || locale == 'eng' || locale.startsWith('en-')) {
+      return 'en';
+    }
+    if (locale.startsWith('zh')) {
+      return locale.contains('tw') ||
+              locale.contains('hk') ||
+              locale.contains('hant')
+          ? 'zh-Hant'
+          : 'zh-Hans';
+    }
+    if (locale == 'romanization' || locale == 'romanized') return 'romaji';
+    if (locale == 'japanese') return 'ja';
+    if (locale == 'english') return 'en';
+    if (locale == 'chinese') return 'zh-Hans';
+    return locale;
+  }
+
+  String _localeForPrimaryName(dynamic value) {
+    if (value is! String) return 'und';
+    if (RegExp(r'[\u3040-\u30ff]').hasMatch(value)) return 'ja';
+    if (RegExp(r'[A-Za-z]').hasMatch(value) &&
+        !RegExp(r'[\u3400-\u9fff]').hasMatch(value)) {
+      return 'romaji';
+    }
+    return value.trim().isEmpty ? 'und' : 'ja';
   }
 
   AsmrOnePlaylist _playlist(Map<String, dynamic> raw) {
@@ -715,30 +946,32 @@ class AsmrOneRepository {
     );
   }
 
-  String? _coverUrl(Map<String, dynamic> raw) {
-    for (final key in [
-      'mainCoverUrl',
-      'main_cover_url',
-      'main_cover_url_small',
-      'main_cover_url_large',
-      'coverUrl',
-      'cover_url',
-      'coverImageUrl',
-      'cover_image_url',
-      'cover',
-      'coverImage',
-      'cover_image',
-      'smallCoverUrl',
-      'small_cover_url',
-      'largeCoverUrl',
-      'large_cover_url',
-      'thumbnailUrl',
-      'thumbnail_url',
-      'thumbnail',
-      'image',
-      'jacketUrl',
-      'jacket_url',
-    ]) {
+  String? _coverUrl(Map<String, dynamic> raw, {List<String>? candidates}) {
+    for (final key
+        in candidates ??
+            const [
+              'mainCoverUrl',
+              'main_cover_url',
+              'main_cover_url_small',
+              'main_cover_url_large',
+              'coverUrl',
+              'cover_url',
+              'coverImageUrl',
+              'cover_image_url',
+              'cover',
+              'coverImage',
+              'cover_image',
+              'smallCoverUrl',
+              'small_cover_url',
+              'largeCoverUrl',
+              'large_cover_url',
+              'thumbnailUrl',
+              'thumbnail_url',
+              'thumbnail',
+              'image',
+              'jacketUrl',
+              'jacket_url',
+            ]) {
       final candidate = raw[key];
       if (candidate == null) continue;
       final value = _string(_urlValue(candidate));

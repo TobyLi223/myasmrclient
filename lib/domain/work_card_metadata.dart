@@ -2,31 +2,62 @@ import 'dart:convert';
 
 import 'card_tag_category.dart';
 import 'media_kind.dart';
+import 'rj_number.dart';
 import 'source_work.dart';
+
+Map<CardTagCategory, String> _optionalMetadataValue(
+  CardTagCategory category,
+  String? value,
+) => value == null ? const {} : {category: value};
 
 class WorkCardMetadata {
   const WorkCardMetadata(
     this._values, {
     this.languages = const [],
+    this.relatedEditions = const [],
+    this.contentLanguages = const [],
+    this.circleNames = const [],
     this.voiceActors = const [],
     this.isTranslation = false,
+    this.currentLanguage,
     this.averageRatingRaw,
   });
 
   final Map<CardTagCategory, String> _values;
   final List<WorkLanguageEdition> languages;
+  final List<WorkLanguageEdition> relatedEditions;
+  final List<String> contentLanguages;
+  final List<String> circleNames;
   final List<String> voiceActors;
   final bool isTranslation;
+  final String? currentLanguage;
   final double? averageRatingRaw;
 
   String? valueFor(CardTagCategory category) => _values[category];
-  List<String> get languageLabels =>
-      languages.map((edition) => edition.label).toSet().toList();
-  List<String> get compactLanguageLabels => languages
-      .map((edition) => edition.compactLabel)
-      .whereType<String>()
-      .toSet()
-      .toList(growable: false);
+  String? get currentLanguageLabel =>
+      currentLanguage == null ? null : _languageLabel(currentLanguage!);
+  List<String> get languageLabels {
+    final labels = <String>[];
+    final seen = <String>{};
+    final current = currentLanguageLabel;
+    if (current != null && seen.add(current)) labels.add(current);
+    for (final edition in languages) {
+      if (seen.add(edition.label)) labels.add(edition.label);
+    }
+    return List.unmodifiable(labels);
+  }
+
+  List<String> get compactLanguageLabels {
+    final labels = <String>[];
+    final seen = <String>{};
+    for (final edition in languages) {
+      final compact = edition.compactLabel;
+      if (compact != null && seen.add(compact)) {
+        labels.add(compact);
+      }
+    }
+    return List.unmodifiable(labels);
+  }
 
   factory WorkCardMetadata.fromSourceWork(SourceWork work) {
     final raw = _decode(work.metadataJson);
@@ -62,28 +93,34 @@ class WorkCardMetadata {
             'languages',
             'language',
           ]);
-    final otherLanguageEditions = isEara
-        ? null
-        : _first(raw, const [
-            'other_language_editions_in_db',
-            'otherLanguageEditionsInDb',
-            'other_language_editions',
-            'otherLanguageEditions',
-          ]);
-    final translation = isEara
-        ? null
-        : raw['translation_info'] ??
-              raw['translationInfo'] ??
-              raw['is_translation'] ??
-              raw['isTranslation'];
+    final otherLanguageEditions = _first(raw, const [
+      'other_language_editions_in_db',
+      'otherLanguageEditionsInDb',
+      'other_language_editions',
+      'otherLanguageEditions',
+    ]);
+    final websiteLinkedEditions = raw['other_language_editions_in_db'];
+    final translation =
+        raw['translation_info'] ??
+        raw['translationInfo'] ??
+        raw['is_translation'] ??
+        raw['isTranslation'];
+    final currentLanguage = _currentLanguageCode(
+      raw,
+      translation,
+      workRj: work.rj,
+    );
     final translated = _isTranslation(translation);
-    final languages = _languageEditions(
+    final editionData = _languageEditions(
       rawLanguages,
       otherLanguageEditions,
       translation,
-      work.title,
-      currentLanguage: _currentLanguageCode(raw, translation),
+      linkedEditions: websiteLinkedEditions,
+      currentLanguage: currentLanguage,
+      workRj: work.rj,
+      isAsmrOne: !isEara,
     );
+    final languages = editionData.languages;
     final subtitle = isEara
         ? null
         : _first(raw, const [
@@ -98,26 +135,39 @@ class WorkCardMetadata {
           ? const ['ageCategoryString', 'age_category_string']
           : const ['age_category_string', 'ageCategoryString'],
     );
-    final releaseDate = _first(
-      raw,
-      isEara
-          ? const [
-              'releaseDate',
-              'publishedAt',
-              'published_at',
-              'date',
-              'published',
-            ]
-          : const [
-              'releaseDate',
-              'release_date',
-              'release',
-              'publishedAt',
-              'published_at',
-              'date',
-              'published',
-            ],
-    );
+    final dateKeys = isEara
+        ? const [
+            'releaseDate',
+            'release_date',
+            'publishedAt',
+            'published_at',
+            'date',
+            'published',
+          ]
+        : work.sourceKey == 'japanese-asmr'
+        ? const [
+            'site_published_at',
+            'sitePublishedAt',
+            'releaseDate',
+            'release_date',
+            'release',
+            'publishedAt',
+            'published_at',
+            'date',
+            'published',
+          ]
+        : const [
+            'releaseDate',
+            'release_date',
+            'release',
+            'site_published_at',
+            'sitePublishedAt',
+            'publishedAt',
+            'published_at',
+            'date',
+            'published',
+          ];
+    final releaseDate = _first(raw, dateKeys);
     final nsfw = isEara
         ? null
         : _first(raw, const ['nsfw', 'age_rating', 'ageRating']);
@@ -154,6 +204,8 @@ class WorkCardMetadata {
 
     final effectiveDuration = work.duration ?? _audioDurationFromTracks(work);
     final multilingual = _join([
+      if ((languages.isNotEmpty || translated) && currentLanguage != null)
+        _languageLabel(currentLanguage),
       languages.map((edition) => edition.label).toSet().join(' · '),
       if (translated) '翻译版',
     ]);
@@ -171,7 +223,7 @@ class WorkCardMetadata {
         : _displayRating(
             rawRating,
             languages,
-            currentLanguage: _currentLanguageCode(raw, translation),
+            currentLanguage: currentLanguage,
           );
     final values = <CardTagCategory, String>{
       if (work.tags.isNotEmpty) CardTagCategory.tags: work.tags.join(' · '),
@@ -190,74 +242,186 @@ class WorkCardMetadata {
       if (_names(circle).isNotEmpty) CardTagCategory.circle: _names(circle),
       if (_names(voices).isNotEmpty)
         CardTagCategory.voiceActors: _names(voices),
-      if (priceLabel case final label?) CardTagCategory.price: label,
-      if (downloads != null) CardTagCategory.downloads: _numberLabel(downloads),
-      if (displayRating case final label?) CardTagCategory.averageRating: label,
-      if (reviewCountLabel case final label?)
-        CardTagCategory.reviewCount: label,
-      if (userRatingLabel case final label?) CardTagCategory.userRating: label,
+      ..._optionalMetadataValue(CardTagCategory.price, priceLabel),
+      ..._optionalMetadataValue(
+        CardTagCategory.downloads,
+        downloads == null ? null : _numberLabel(downloads),
+      ),
+      ..._optionalMetadataValue(CardTagCategory.averageRating, displayRating),
+      ..._optionalMetadataValue(CardTagCategory.reviewCount, reviewCountLabel),
+      ..._optionalMetadataValue(CardTagCategory.userRating, userRatingLabel),
     };
     return WorkCardMetadata(
       values,
       languages: languages,
+      relatedEditions: editionData.relatedEditions,
+      contentLanguages: editionData.contentLanguages,
+      circleNames: _namesList(circle),
       voiceActors: voiceActorNames,
       isTranslation: translated,
+      currentLanguage: currentLanguage,
       averageRatingRaw: rawRating,
     );
   }
 
-  static List<WorkLanguageEdition> _languageEditions(
+  static _LanguageEditionData _languageEditions(
     dynamic languages,
     dynamic otherEditions,
-    dynamic translation,
-    String currentTitle, {
+    dynamic translation, {
+    dynamic linkedEditions,
     String? currentLanguage,
+    required String workRj,
+    required bool isAsmrOne,
   }) {
-    final result = <WorkLanguageEdition>[];
-    final seen = <String>{};
+    final reported = <WorkLanguageEdition>[];
+    final relatedByRj = <String, WorkLanguageEdition>{};
+    final conflictingRjs = <String>{};
+    final asmrOneEditionsByLanguage = <String, WorkLanguageEdition>{};
+    final contentLanguages = <String>[];
+    final seenLanguages = <String>{};
+    final currentRj = _validRj(workRj);
 
-    void add(dynamic raw, {String? fallbackTitle}) {
+    void addLanguage(
+      dynamic raw, {
+      bool allowRelation = false,
+      bool isSearchable = false,
+    }) {
       final code = _languageCode(raw);
       if (code == null) return;
-      final title = _languageTitle(raw) ?? fallbackTitle;
-      final workId = _languageWorkId(raw);
-      final key = '${code.toLowerCase()}\u0000${title ?? ''}';
-      if (!seen.add(key)) return;
-      result.add(
-        WorkLanguageEdition(
+      final languageKey =
+          _canonicalLanguageCode(code) ?? _normalizeLanguage(code);
+      if (seenLanguages.add(languageKey)) contentLanguages.add(code);
+      if (_sameLanguage(code, currentLanguage)) return;
+      if (reported.every((edition) => !_sameLanguage(edition.code, code))) {
+        reported.add(
+          WorkLanguageEdition(code: code, label: _languageLabel(code)),
+        );
+      }
+      if (!allowRelation || raw is! Map) return;
+      if (isAsmrOne) {
+        final sourceId = raw['source_id'] ?? raw['sourceId'];
+        final rj = isSearchable
+            ? (sourceId is String ? _validRj(sourceId) : null)
+            : _editionRj(raw);
+        if (rj == null || rj == currentRj) return;
+        final edition = WorkLanguageEdition(
           code: code,
           label: _languageLabel(code),
-          title: title,
-          workId: workId,
-        ),
+          title: _languageTitle(raw),
+          workId: _languageWorkId(raw),
+          sourceId: _languageSourceId(raw),
+          workNo: rj,
+          isSearchable: isSearchable,
+        );
+        final key = _canonicalLanguageCode(code) ?? _normalizeLanguage(code);
+        final existing = asmrOneEditionsByLanguage[key];
+        if (existing == null || (isSearchable && !existing.isSearchable)) {
+          asmrOneEditionsByLanguage[key] = edition;
+        }
+        return;
+      }
+      final rj = _editionRj(raw);
+      if (rj == null || rj == currentRj) return;
+      final edition = WorkLanguageEdition(
+        code: code,
+        label: _languageLabel(code),
+        title: _languageTitle(raw),
+        workId: _languageWorkId(raw),
+        sourceId: _languageSourceId(raw),
+        workNo: rj,
+        isSearchable: true,
       );
+      final existing = relatedByRj[rj];
+      if (existing == null) {
+        relatedByRj[rj] = edition;
+      } else if (!_sameLanguage(existing.code, edition.code)) {
+        conflictingRjs.add(rj);
+      }
     }
 
     for (final language in _entries(languages)) {
-      add(language);
+      addLanguage(language, allowRelation: true, isSearchable: !isAsmrOne);
     }
     for (final edition in _entries(otherEditions)) {
-      add(edition);
+      addLanguage(edition, allowRelation: !isAsmrOne);
+    }
+    if (isAsmrOne) {
+      for (final edition in _entries(linkedEditions)) {
+        addLanguage(edition, allowRelation: true, isSearchable: true);
+      }
+      if (translation is Map &&
+          currentLanguage != null &&
+          (_sameLanguage(currentLanguage, 'zh-Hans') ||
+              _sameLanguage(currentLanguage, 'zh-Hant'))) {
+        final originalWorkno =
+            translation['original_workno'] ?? translation['originalWorkno'];
+        if (originalWorkno is String) {
+          final originalRj = _validRj(originalWorkno);
+          if (originalRj != null && originalRj != currentRj) {
+            asmrOneEditionsByLanguage.putIfAbsent(
+              'ja',
+              () => WorkLanguageEdition(
+                code: 'JPN',
+                label: _languageLabel('JPN'),
+                workNo: originalRj,
+                isSearchable: false,
+              ),
+            );
+          }
+        }
+      }
     }
 
     if (translation is Map) {
-      add(
-        translation,
-        fallbackTitle: _isTranslation(translation) ? currentTitle : null,
-      );
+      addLanguage(translation);
     }
-    if (currentLanguage == null) return result;
-    final normalizedCurrent =
-        _canonicalLanguageCode(currentLanguage) ??
-        _normalizeLanguage(currentLanguage);
-    return result
-        .where(
-          (edition) =>
-              (_canonicalLanguageCode(edition.code) ??
-                  _normalizeLanguage(edition.code)) !=
-              normalizedCurrent,
-        )
-        .toList(growable: false);
+    if (currentLanguage != null) {
+      final key =
+          _canonicalLanguageCode(currentLanguage) ??
+          _normalizeLanguage(currentLanguage);
+      if (seenLanguages.add(key)) contentLanguages.insert(0, currentLanguage);
+    }
+    return _LanguageEditionData(
+      languages: reported,
+      relatedEditions: isAsmrOne
+          ? _visibleAsmrOneEditions(asmrOneEditionsByLanguage, currentLanguage)
+          : relatedByRj.entries
+                .where((entry) => !conflictingRjs.contains(entry.key))
+                .map((entry) => entry.value)
+                .toList(growable: false),
+      contentLanguages: contentLanguages,
+    );
+  }
+
+  static List<WorkLanguageEdition> _visibleAsmrOneEditions(
+    Map<String, WorkLanguageEdition> editions,
+    String? currentLanguage,
+  ) {
+    final current = currentLanguage == null
+        ? null
+        : _canonicalLanguageCode(currentLanguage);
+    final simplified = editions['zh-hans'];
+    final traditional = editions['zh-hant'];
+    final japanese = editions['ja'];
+
+    // Chinese-to-Chinese chips are shown only for searchable ASMR.ONE records.
+    // Known Japanese and Japanese-to-Chinese RJ numbers remain copy targets.
+    if (current == 'zh-hans') {
+      final searchableTraditional = traditional?.isSearchable == true
+          ? traditional
+          : null;
+      return [?searchableTraditional, ?japanese];
+    }
+    if (current == 'zh-hant') {
+      final searchableSimplified = simplified?.isSearchable == true
+          ? simplified
+          : null;
+      return [?searchableSimplified, ?japanese];
+    }
+    if (current == 'ja') {
+      return [?simplified, ?traditional];
+    }
+    return editions.values.toList(growable: false);
   }
 
   static Iterable<dynamic> _entries(dynamic value) {
@@ -320,14 +484,11 @@ class WorkCardMetadata {
   static String? _languageWorkId(dynamic value) {
     if (value is! Map) return null;
     for (final key in const [
-      'id',
-      'work_id',
-      'workId',
+      'rj',
       'source_id',
       'sourceId',
-      'workno',
-      'workNo',
-      'rj',
+      'work_id',
+      'workId',
     ]) {
       final candidate = value[key];
       if (candidate is String || candidate is num) {
@@ -338,11 +499,96 @@ class WorkCardMetadata {
     return null;
   }
 
+  static String? _languageSourceId(dynamic value) {
+    if (value is! Map) return null;
+    for (final key in const [
+      'id',
+      'source_id',
+      'sourceId',
+      'work_id',
+      'workId',
+    ]) {
+      final candidate = value[key];
+      if (candidate is String || candidate is num) {
+        final text = '$candidate'.trim();
+        if (text.isNotEmpty) return text;
+      }
+    }
+    return null;
+  }
+
+  static String? _editionRj(Map value) {
+    for (final key in const [
+      'rj',
+      'workno',
+      'workNo',
+      'work_no',
+      'work_number',
+      'workNumber',
+      'source_id',
+      'sourceId',
+    ]) {
+      final candidate = value[key];
+      // Database ids are often numeric and must not be guessed as RJ numbers.
+      // Only an explicit RJ-prefixed string is a safe cross-edition link.
+      if (candidate is! String) continue;
+      final rj = _validRj(candidate);
+      if (rj != null) return rj;
+    }
+    return null;
+  }
+
+  static String? _validRj(String value) {
+    try {
+      return normalizeRj(value);
+    } on ArgumentError {
+      return null;
+    }
+  }
+
+  static bool _sameLanguage(String first, String? second) {
+    if (second == null) return false;
+    final firstCanonical = _canonicalLanguageCode(first);
+    final secondCanonical = _canonicalLanguageCode(second);
+    return firstCanonical != null && secondCanonical != null
+        ? firstCanonical == secondCanonical
+        : _normalizeLanguage(first) == _normalizeLanguage(second);
+  }
+
   static String? _currentLanguageCode(
     Map<String, dynamic> raw,
-    dynamic translation,
-  ) {
+    dynamic translation, {
+    required String workRj,
+  }) {
+    final currentRj = _validRj(workRj);
+    for (final source in [
+      raw['language_editions'],
+      raw['other_language_editions_in_db'],
+      raw['otherLanguageEditionsInDb'],
+      raw['other_language_editions'],
+      raw['otherLanguageEditions'],
+    ]) {
+      for (final entry in _entries(source)) {
+        if (entry is Map && _editionRj(entry) == currentRj) {
+          final exactLanguage = _languageCode(entry);
+          if (exactLanguage != null) return exactLanguage;
+        }
+      }
+    }
+    if (translation is Map) {
+      final declaredLanguage = _languageCode(
+        translation['lang'] ??
+            translation['language'] ??
+            translation['code'] ??
+            translation['locale'],
+      );
+      if (declaredLanguage != null) return declaredLanguage;
+    }
     final direct = _first(raw, const [
+      'current_language',
+      'currentLanguage',
+      'current_language_code',
+      'currentLanguageCode',
       'language',
       'lang',
       'language_code',
@@ -351,14 +597,6 @@ class WorkCardMetadata {
     ]);
     final directCode = _languageCode(direct);
     if (directCode != null) return directCode;
-    if (translation is Map) {
-      return _languageCode(
-        translation['lang'] ??
-            translation['language'] ??
-            translation['code'] ??
-            translation['locale'],
-      );
-    }
     return null;
   }
 
@@ -374,6 +612,7 @@ class WorkCardMetadata {
       'jpn',
       'japanese',
       '日本語',
+      '日本',
       '日语',
       '日文',
       '日',
@@ -381,7 +620,6 @@ class WorkCardMetadata {
       return 'ja';
     }
     if (const {
-      'zh',
       'zh-cn',
       'zh-hans',
       'zh-sg',
@@ -392,6 +630,7 @@ class WorkCardMetadata {
       'chs',
       'simplified',
       'simplified chinese',
+      '简中',
       '简',
       '简体',
       '简体中文',
@@ -412,6 +651,7 @@ class WorkCardMetadata {
       'cht',
       'traditional',
       'traditional chinese',
+      '繁中',
       '繁',
       '繁体',
       '繁體',
@@ -451,6 +691,10 @@ class WorkCardMetadata {
   }
 
   static String _languageLabel(String code) {
+    final normalized = _normalizeLanguage(code);
+    if (const {'zh', 'chinese', '中文'}.contains(normalized)) {
+      return '中文（简繁未区分）';
+    }
     return switch (_canonicalLanguageCode(code)) {
       'ja' => '日语',
       'zh-hans' => '简体中文',
@@ -588,10 +832,11 @@ class WorkCardMetadata {
   }
 
   static String _ageLabel(dynamic value) {
-    final normalized = '$value'.toLowerCase();
+    final normalized = '$value'.trim().toLowerCase();
     if (value is String && value.trim().isNotEmpty) {
       if (const [
         '全年齢',
+        '全年齡',
         '全年齢対象',
         '全年齢向け',
         '全年龄',
@@ -599,12 +844,17 @@ class WorkCardMetadata {
         'all',
         'all ages',
         'all-ages',
+        'general',
       ].contains(normalized)) {
         return '全年龄';
       }
       if (const ['成年向け', '成人向け', 'adult'].contains(normalized)) {
-        return '成人向';
+        return 'R-18';
       }
+      final compact = normalized.replaceAll(RegExp(r'[\s_-]'), '');
+      if (RegExp(r'^r15(?:\+)?$').hasMatch(compact)) return 'R-15';
+      if (RegExp(r'^r18g(?:\+)?$').hasMatch(compact)) return 'R-18G';
+      if (RegExp(r'^r18(?:\+)?$').hasMatch(compact)) return 'R-18';
       return value.trim();
     }
     if (value == 0 ||
@@ -617,7 +867,7 @@ class WorkCardMetadata {
         value == 1 ||
         normalized == '1' ||
         normalized == 'true') {
-      return '成人向';
+      return 'R-18';
     }
     return normalized;
   }
@@ -708,12 +958,22 @@ class WorkLanguageEdition {
     required this.label,
     this.title,
     this.workId,
+    this.sourceId,
+    this.workNo,
+    this.isSearchable = true,
   });
 
   final String code;
   final String label;
   final String? title;
   final String? workId;
+  final String? sourceId;
+  final String? workNo;
+
+  /// Search the RJ in the selected source when true; otherwise copy it.
+  final bool isSearchable;
+
+  String? get displayId => workNo;
 
   String? get compactLabel => switch (label) {
     '日语' => '日',
@@ -721,6 +981,19 @@ class WorkLanguageEdition {
     '繁体中文' => '繁',
     '英语' => '英',
     '韩语' => '韩',
+    '中文（简繁未区分）' => '中',
     _ => null,
   };
+}
+
+class _LanguageEditionData {
+  const _LanguageEditionData({
+    required this.languages,
+    required this.relatedEditions,
+    required this.contentLanguages,
+  });
+
+  final List<WorkLanguageEdition> languages;
+  final List<WorkLanguageEdition> relatedEditions;
+  final List<String> contentLanguages;
 }
